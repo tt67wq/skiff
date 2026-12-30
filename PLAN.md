@@ -1,12 +1,13 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：草案 v0 · 2026-12-30 · 待确认项见 §9
+> 状态：草案 v1 · 2026-12-30 · 待确认项见 §10
+> dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 
 ## 0. 一句话
 
-skiff 用 Go 重写 dragonboat 的**最小功能集合**：进程内多 Raft group、
+skiff 用 Go 重写**最小功能集合**的多 group Raft 共识库：
 选举、日志复制、快照、成员变更、session 幂等、线性读、重启恢复。
-不追求兼容 dragonboat 的 API 与磁盘格式，也不追求吞吐极限。
+不兼容 dragonboat 的 API 与磁盘格式，也不追求吞吐极限。
 
 ## 1. 目标与非目标
 
@@ -18,7 +19,7 @@ skiff 用 Go 重写 dragonboat 的**最小功能集合**：进程内多 Raft gro
 - 读：ReadIndex 线性读、SyncRead（等 apply 完成）、StaleRead
 - 快照：定期快照 + 日志压缩；重启从快照 + 日志恢复
 - 成员变更：单次一个的 AddNode / RemoveNode
-- 依赖尽量少：**标准库 + 无第三方**（首版）
+- 首版零第三方依赖（只用标准库）
 
 ### 非目标（明确不做）
 
@@ -26,13 +27,13 @@ skiff 用 Go 重写 dragonboat 的**最小功能集合**：进程内多 Raft gro
 |---|---|
 | gossip / memberlist | 地址由配置静态给出；同时去掉一条重依赖 |
 | witness / observer 节点 | 只做 voter |
-| protobuf 生成代码 | 手写 varint 编码，消息种类 ~15 种 |
+| protobuf 生成代码 | 手写 varint 编码，消息种类 ~12 种 |
 | 压缩（snappy） | 日志与快照不压缩 |
 | metrics / 限流 / 事件监听 | 首版不做可观测性 |
 | 并发状态机 / 磁盘状态机 | 只保留内存版 `StateMachine` 接口 |
 | snapshot streaming / chunk | 快照走普通分片消息 |
 | Quiesce / leadership transfer / TLS | 后续按需加 |
-| 兼容 dragonboat 的 pebble logdb 格式与 Go API | 明确不需要 |
+| 兼容 dragonboat 的 API 与 pebble 格式 | 明确不需要 |
 
 ## 2. 对外 API 草图
 
@@ -67,37 +68,111 @@ type StateMachine interface {
 }
 ```
 
-配置只需要：`NodeID / ClusterID / DataDir / ListenAddr / Members / ElectionRTT / HeartbeatRTT /
-SnapshotEntries / CompactionOverhead`。
+## 3. 分层（自下而上）
 
-## 3. 架构
+依赖图（上依赖下，同层互不依赖）：
 
 ```
-skiff/
-  host.go           对外门面：group 注册表、请求路由
-  cluster.go        单个 group 的驱动循环（tick / step / apply / snapshot）
-  config.go         配置与校验
-  session.go        session 幂等
-  statemachine.go   用户接口
-  internal/
-    raft/           共识核心：纯状态机，不碰 IO
-      raft.go       step(state, msg) -> effects
-      log.go        日志条目内存视图
-      tracker.go    进度跟踪 + 多数派
-      readindex.go
-    wal/            分段预写日志（自写，零依赖）
-    snapshot/       快照文件读写
-    transport/      TCP，定长帧 + 批量消息
-    wire/           消息编解码（手写 varint）
-    rsm/            状态机管理、快照触发、apply 循环
+              L7  加固：模型测试 / 故障注入 / 基准
+                        ↑
+              L6  Host：多 group 门面 + 生命周期
+                        ↑
+              L5  Session 幂等 + 读语义
+                        ↑
+              L4  驱动：每 group 一个循环，Effect → IO
+              ↙         ↓          ↘
+   L1  WAL + 快照   L3  Raft 核心   L2  消息 + TCP 传输
+              ↘         ↓          ↙
+                 L0  原语（编码 / 原子文件 / 时钟）
 ```
 
-三条铁律：
+构建顺序：**L0 → L1 → L2 → L3 → L4 → L5 → L6 → L7**。
+每一层都有独立的接口契约与完成定义；下层没通过 DoD 不往上走。
 
-1. **raft 核心是纯函数**：输入消息与本地事件，输出待发消息与待持久化条目。
-   单 group 单 goroutine 驱动，便于确定性测试。
-2. **时钟由外部驱动**：`tick` 由 `time.Ticker` 触发，测试里手动推进。
-3. **持久化先于应答**：日志与 vote 必须先 fsync 再回包或发消息。
+### L0 原语层 — `internal/codec` `internal/fileutil` `internal/clock`（~500 行）
+
+- 职责：varint/tag 编解码、校验和（CRC32C）、**原子写文件**（tmp → fsync → rename → 目录 fsync）、
+  尾部损坏检测与截断、tick 时钟抽象（真实 ticker / 测试可控）。
+- 接口：最小字节读写器；`AtomicWrite(path, data)`；`Tick(interval) <-chan struct{}`。
+- **不依赖任何业务概念**（不知道 Raft）。
+- DoD：编解码 round-trip fuzz 1 万次通过；写到一半的文件能被恢复逻辑识别并截掉尾巴。
+
+### L1 存储层 — `internal/wal` `internal/snapshot` `internal/meta`（~900 行）
+
+- 职责：分段预写日志（append / read range / 冲突截断 / 前缀压缩 / 重启恢复）、
+  快照文件读写（临时文件 + 原子替换）、元数据文件（term / votedFor / commitIndex）。
+- 接口：
+  ```go
+  type LogStore interface {           // 只认 index/term 数字，不懂 Raft
+      Append(entries []Entry, sync bool) error
+      Read(from, to uint64) ([]Entry, error)
+      TruncateAfter(index uint64) error     // 冲突覆盖
+      CompactBefore(index uint64) error     // 快照后砍前缀
+      Last() (index, term uint64, ok bool)
+  }
+  type SnapshotStore interface { Save(meta, data) error; Load() (meta, data, error); KeepOnly(index) error }
+  type MetaStore interface { Save(Meta) error; Load() (Meta, bool, error) }
+  ```
+- DoD：随机写 10 万条 → 重启读回一致；断点截断可自愈；`Append+fsync` 延迟基准留档。
+
+### L2 消息与传输层 — `internal/wire` `internal/transport`（~800 行）
+
+- 职责：消息类型定义（Vote / AppendEntries / InstallSnapshot / 各类 Resp / 心跳）、手写编解码、
+  TCP 监听与拨号、连接复用与重连、发送队列、失败回调。
+- 接口：
+  ```go
+  type Transport interface {
+      Send(to uint64, msgs []Message) error
+      Start(onMsg func(from uint64, msgs []Message))
+      Stop()
+  }
+  ```
+- **不依赖 Raft 逻辑**：对 transport 来说，消息只是带类型的字节载荷。
+- 可测性要求：注入「丢包 / 延迟 / 重排」的 wrapper 必须存在。
+- DoD：回环互发通过；对端断开自动重连；5% 丢包下不阻塞；`-race` 干净。
+
+### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
+
+- 职责：term / votedFor / 角色、日志内存索引、复制进度 tracker、选举与心跳、日志匹配与提交规则
+  （**只提交当前 term**）、快照触发判定、单步成员变更、ReadIndex 状态。
+- 关键设计：**纯函数式状态机**，不碰 IO、不碰时钟、不起 goroutine：
+  ```go
+  type State struct{ ... }
+  func NewState(cfg Config, peers map[uint64]string) *State
+  func (s *State) Tick(now uint64) []Effect
+  func (s *State) Step(msg Message) []Effect
+  ```
+  `Effect` 是「意图」：`Send(to,msg)` / `Persist(entries, hardState)` / `TruncateAfter(i)` /
+  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)`。
+  真正的 IO 由 L4 执行。
+- DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
+  不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）。
+
+### L4 驱动层 — `internal/group`（~1200 行）
+
+- 职责：把 L1/L2/L3 粘起来。每 group 一个 goroutine，统一处理 tick / 收消息 / 客户端请求；
+  把 `Effect` 落实为真实 IO：**先持久化（fsync）再发消息/apply**；apply 循环调 `StateMachine.Update`；
+  快照：触发 → SaveSnapshot 到临时文件 → 原子替换 → 写元数据 → 压缩日志；
+  恢复：读 meta + 最新快照 + 重放日志。
+- DoD：单 group 单节点「写 → 持久化 → apply → 重启 → 恢复」全闭环；
+  3 节点真 TCP 读写通过；杀 1 个仍可用。
+
+### L5 会话与读语义层 — `internal/session` + 读路径（~500 行）
+
+- 职责：session 注册/注销/去重（随状态机快照一起持久化）、ReadIndex（心跳确认多数派）、
+  SyncRead（等 applyIndex 追上）、StaleRead。
+- DoD：同 session 同序列号重复提交只应用一次；leader 失联后不返回旧读；SyncRead 立即可见。
+
+### L6 宿主层 — `host.go` `cluster.go` `config.go`（~600 行）
+
+- 职责：多 group 的注册表与生命周期（StartCluster / StopCluster / Close）、请求路由、
+  启动时扫描数据目录恢复所有 group、配置校验。
+- DoD：2 个以上 group 并行互不影响；Host 重启后所有 group 恢复；关闭干净无残留 goroutine。
+
+### L7 加固（不新增包）
+
+- 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。
+- DoD：1000 个随机种子全部通过（见 §7）。
 
 ## 4. 关键设计决策
 
@@ -107,12 +182,13 @@ skiff/
 | D2 | 日志存储 | 自写分段 WAL，不引 pebble | 零依赖；数据量级不需要 LSM |
 | D3 | 编码 | 手写 varint + tag | 去掉 6k 行生成代码 |
 | D4 | 并发模型 | 每 group 单 goroutine + channel | 简单、无锁；性能后置 |
-| D5 | 成员变更 | 一次一个节点，串行生效 | 不做 joint consensus，但保证单步安全 |
-| D6 | 提交规则 | 只提交当前 term 的条目 | Raft 论文 §5.4.2，经典坑 |
-| D7 | 读 | ReadIndex + 心跳确认多数派 | 不依赖时钟 |
-| D8 | 快照 | 全量写到临时文件再原子改名 | 无分片、无压缩 |
-| D9 | fsync | 每批 commit 前 fsync 一次 | 真正确认语义 |
-| D10 | 传输 | TCP，长度前缀帧，消息打包 | 首版不做 TLS |
+| D5 | Raft 核心形态 | 纯函数：`Step/Tick → []Effect` | 可确定性测试，IO 与算法彻底分离 |
+| D6 | 成员变更 | 一次一个节点，串行生效 | 不做 joint consensus，但保证单步安全 |
+| D7 | 提交规则 | 只提交当前 term 的条目 | Raft 论文 §5.4.2，经典坑 |
+| D8 | 读 | ReadIndex + 心跳确认多数派 | 不依赖时钟 |
+| D9 | 快照 | 全量写临时文件再原子改名 | 无分片、无压缩 |
+| D10 | 持久化顺序 | 日志 fsync 先于应答/发消息 | 真正确认语义 |
+| D11 | 传输 | TCP，长度前缀帧，消息打包 | 首版不做 TLS |
 
 ## 5. 磁盘布局
 
@@ -124,36 +200,37 @@ skiff/
   snapshot/<clusterID>/<nodeID>/<index>.meta   # 快照元数据（index/term/成员）
 ```
 
-恢复顺序：读快照 → 装载状态机 → 依序 replay 快照之后的日志 → 恢复 commitIndex。
+恢复顺序：读 state → 读最新快照 → 装载状态机 → 重放快照之后的日志 → 恢复 commitIndex。
 
-## 6. 里程碑
+## 6. 里程碑（与层对齐）
 
-| 里程碑 | 内容 | 验收 | 估时 |
+| 阶段 | 完成层 | 验收 | 估时 |
 |---|---|---|---|
-| M0 | 骨架、wire 编解码、分段 WAL、配置 | 编解码 + WAL 单测通过 | 1 周 |
-| M1 | 单节点：选举、追加、提交、apply | 单节点写读闭环 | 1 周 |
-| M2 | 多节点：TCP 传输、选举、复制、心跳 | 3 节点正常读写，杀 1 个仍可用 | 1.5 周 |
-| M3 | 快照 + 压缩 + 重启恢复 | 写 N 条后重启，状态一致 | 1.5 周 |
-| M4 | Session 幂等 + ReadIndex / SyncRead | 重复提交只生效一次；读不返回旧值 | 1 周 |
-| M5 | 成员变更 + 多 group 并发 | 增删节点后集群正常；2 个 group 互不影响 | 1.5 周 |
-| M6 | 加固：模型测试 + 故障注入 + 文档 | 见 §7 全部通过 | 2 周 |
+| P0 | L0 | 编解码 / 原子写 / 时钟单测通过 | 0.5 周 |
+| P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 | 1 周 |
+| P2 | L2 | TCP 传输回环、重连、丢包注入通过 | 1 周 |
+| P3 | L3 | **内存 3 节点集群**选主 + 复制跑通，不变量全过 | 1.5 周 |
+| P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
+| P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
+| P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
+| P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-合计约 9 周（单人）。
+合计约 9.5 周（单人）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
 
-## 7. 测试策略（真正的验收）
+## 7. 测试策略
 
-1. **单测**：raft 核心的所有状态迁移（确定性输入输出）
-2. **集群集成**：3 节点 / 5 节点，同步读写
+1. **每层自带单测**（见各层 DoD），下层不稳不往上建
+2. **集群集成**：3 节点 / 5 节点同步读写
 3. **故障注入**：随机杀 leader、随机重启、随机丢包与延迟
 4. **模型测试**：随机事件序列 + 随机分区，结束后比对所有节点状态机
-5. **不变量检查**（每条都断言）：
+5. **不变量**（每条都断言）：
    - 已提交的日志不丢
    - 同一 index 上不出现两个不同 term 的条目
    - 任意时刻最多一个 leader（同 term）
    - apply 顺序单调、无空洞
 6. **重启一致性**：任意时间点重启，恢复后与快照状态一致
 
-通过标准：上述测试跑 1000 轮随机种子全部通过。
+一根红线：M3（L3）阶段就写「内存集群 + 不变量检查」，后面每加一层都跑它，不许退化。
 
 ## 8. 风险
 
@@ -161,18 +238,31 @@ skiff/
 |---|---|---|
 | Raft 细节写错（提交规则、日志匹配） | 丢数据且难察觉 | 严格照论文 §5.4；模型测试兜底 |
 | 快照与日志边界不一致 | 重启后状态错 | 快照点单点写入 + 原子改名 + 单测覆盖 |
-| 成员变更与选举并发 | 双 leader | 单步变更 + 变更期间禁选（Raft 论文 §4.2 思路） |
-| 性能太差 | 不可用 | 首版不优化；M6 后按需做批量/流水线 |
+| 成员变更与选举并发 | 双 leader | 单步变更 + 变更期间禁选（论文 §4.2 思路） |
+| 分层后上层返工改下层接口 | 返工 | 每层接口先在 PLAN 里定死；改动走决策表 |
+| 性能太差 | 不可用 | 首版不优化；P7 后按需做批量/流水线 |
 | scope 蔓延 | 写不完 | 非目标表当合同，新增需明确同意 |
 
-## 9. 待确认
+## 9. 与 dragonboat 的对应（只作参考）
+
+| skiff 层 | dragonboat 对应 | 差别 |
+|---|---|---|
+| L0 原语 | internal/fileutil, internal/utils, internal/id | 重写，去掉 vfs/bitmap 等 |
+| L1 存储 | internal/logdb（pebble + sharded） | 改自写分段 WAL，零依赖 |
+| L2 传输 | internal/transport + raftpb | 手写编解码；砍 gossip/chunk/metrics |
+| L3 核心 | internal/raft | 改成纯函数 `Step → []Effect` |
+| L4 驱动 | node.go, engine.go, internal/rsm | 砍掉 worker 池/bitmap 调度，先单 goroutine |
+| L5 会话/读 | client, internal/rsm/session* | 保留语义，实现简化 |
+| L6 宿主 | nodehost.go | 找回来只留必要方法 |
+
+## 10. 待确认
 
 - [ ] 语言确认：Go 1.24（假设）
-- [ ] 是否需要被现有业务直接替换（若需要，API 需对齐 dragonboat）
-- [ ] 数据规模：单 group 日志量级、快照大小（决定 WAL 分段与快照方式）
-- [ ] 是否需要 TLS / 多数据中心（决定传输层复杂度）
-- [ ] 仓库可见性：GitHub 私有，之后可改
+- [ ] 数据规模：单 group 日志量级、快照大小（决定 WAL 分段大小与快照方式）
+- [ ] 是否需要 TLS / 多数据中心
+- [ ] P3 之前是否引入「状态机 + 校验」的可视化/调试工具
 
-## 10. 变更记录
+## 11. 变更记录
 
-- 2026-12-30 初稿（基于对 dragonboat v3.3.5 内部 fork 的考察）
+- 2026-12-30 初稿：目标、非目标、API 草案、决策、里程碑（v0）
+- 2026-12-30 v1：改为自下而上分层（L0–L7），每层给接口契约与 DoD，里程碑对齐层次
