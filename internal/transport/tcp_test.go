@@ -1,0 +1,477 @@
+package transport
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tt67wq/skiff/internal/codec"
+	"github.com/tt67wq/skiff/internal/storage"
+	"github.com/tt67wq/skiff/internal/wire"
+)
+
+// richMsg builds a message with every field filled; seq rides in LogIndex.
+func richMsg(ty wire.MessageType, cluster, from, to, seq uint64) wire.Message {
+	m := wire.Message{
+		Type: ty, ClusterID: cluster, From: from, To: to,
+		Term: seq + 1, LogTerm: seq + 2, LogIndex: seq, Commit: seq + 3,
+		Reject: seq%2 == 0, Hint: seq + 4,
+		Entries: []storage.Entry{
+			{Index: seq + 1, Term: seq + 2, Type: storage.EntryNormal, Data: []byte(fmt.Sprintf("e-%d", seq))},
+			{Index: seq + 2, Term: seq + 2, Type: storage.EntryConfigChange, Data: []byte{1, 2, 3}},
+		},
+	}
+	if ty == wire.InstallSnapshot {
+		m.Snapshot = &wire.Snapshot{
+			Meta: storage.SnapshotMeta{Index: seq + 1, Term: seq + 2, Config: []byte{9}},
+			Data: []byte(fmt.Sprintf("snap-%d", seq)),
+		}
+	}
+	return m
+}
+
+type collector struct {
+	mu   sync.Mutex
+	msgs []wire.Message
+	done chan struct{}
+}
+
+func newCollector() *collector { return &collector{done: make(chan struct{})} }
+
+func (c *collector) onMsg(msgs []wire.Message) {
+	c.mu.Lock()
+	c.msgs = append(c.msgs, msgs...)
+	c.mu.Unlock()
+	select {
+	case c.done <- struct{}{}:
+	default:
+	}
+}
+
+func (c *collector) wait(t *testing.T, n int, within time.Duration) []wire.Message {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		c.mu.Lock()
+		got := len(c.msgs)
+		c.mu.Unlock()
+		if got >= n {
+			c.mu.Lock()
+			out := append([]wire.Message(nil), c.msgs...)
+			c.mu.Unlock()
+			return out
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d messages, got %d", n, got)
+		}
+		select {
+		case <-c.done:
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// fastSend asserts Send returns within 20ms and reports the error.
+// 20ms 只为抓真阻塞实现（阻塞入队会无限等或等到 Stop），不为测调度延迟；
+// 1ms 在 -race + 高负载下试过 3.97ms 误伤（ISSUE-43）。
+func fastSend(t *testing.T, tr *TCP, cluster, to uint64, msgs []wire.Message) error {
+	t.Helper()
+	start := time.Now()
+	err := tr.Send(cluster, to, msgs)
+	if d := time.Since(start); d > 20*time.Millisecond {
+		t.Fatalf("Send blocked for %v (>20ms)", d)
+	}
+	return err
+}
+
+func mustNew(t *testing.T, addr string, resolve AddrFunc, opts Options) *TCP {
+	t.Helper()
+	tr, err := New(addr, resolve, opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return tr
+}
+
+func TestTCPLoopbackBothDirections(t *testing.T) {
+	colA, colB := newCollector(), newCollector()
+	var addrA, addrB string
+	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrB, nil }, Options{})
+	b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrA, nil }, Options{})
+	if err := a.Start(colA.onMsg); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := b.Start(colB.onMsg); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	addrA, addrB = a.Addr(), b.Addr()
+	t.Cleanup(func() { a.Stop(); b.Stop() })
+	if addrA == "" || addrB == "" {
+		t.Fatalf("Addr() empty after Start: %q %q", addrA, addrB)
+	}
+
+	// ErrQueueFull is documented drop semantics (raft retries on its tick);
+	// the test plays that role: retry only on ErrQueueFull, bounded.
+	sendRetry := func(tr *TCP, to uint64, m wire.Message, label string, i uint64) {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			err := fastSend(t, tr, 7, to, []wire.Message{m})
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, ErrQueueFull) {
+				t.Fatalf("Send %s #%d: %v", label, i, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Send %s #%d: queue full for 5s", label, i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	var sentAB, sentBA []wire.Message
+	for i := uint64(0); i < 1000; i++ {
+		mab := richMsg(wire.MessageType(i%12+1), 7, 1, 2, i)
+		mba := richMsg(wire.MessageType((i+5)%12+1), 7, 2, 1, i)
+		sentAB = append(sentAB, mab)
+		sentBA = append(sentBA, mba)
+		sendRetry(a, 2, mab, "A->B", i)
+		sendRetry(b, 1, mba, "B->A", i)
+	}
+	gotB := colB.wait(t, 1000, 10*time.Second)
+	gotA := colA.wait(t, 1000, 10*time.Second)
+	checkOrdered(t, "A->B", sentAB, gotB, 1)
+	checkOrdered(t, "B->A", sentBA, gotA, 2)
+}
+
+func checkOrdered(t *testing.T, dir string, want, got []wire.Message, from uint64) {
+	t.Helper()
+	var filtered []wire.Message
+	for _, m := range got {
+		if m.From == from {
+			filtered = append(filtered, m)
+		}
+	}
+	if len(filtered) != len(want) {
+		t.Fatalf("%s: got %d msgs from %d, want %d", dir, len(filtered), from, len(want))
+	}
+	for i := range want {
+		w, g := want[i], filtered[i]
+		if g.LogIndex != w.LogIndex {
+			t.Fatalf("%s: out of order at %d: LogIndex=%d want %d", dir, i, g.LogIndex, w.LogIndex)
+		}
+		if g.Type != w.Type || g.Term != w.Term || g.Commit != w.Commit || g.Reject != w.Reject || g.Hint != w.Hint || g.ClusterID != w.ClusterID || g.To != w.To {
+			t.Fatalf("%s: field mismatch at %d: %+v vs %+v", dir, i, g, w)
+		}
+		if len(g.Entries) != len(w.Entries) {
+			t.Fatalf("%s: entries len mismatch at %d", dir, i)
+		}
+		for j := range w.Entries {
+			we, ge := w.Entries[j], g.Entries[j]
+			if ge.Index != we.Index || ge.Term != we.Term || ge.Type != we.Type || !bytes.Equal(ge.Data, we.Data) {
+				t.Fatalf("%s: entry mismatch at %d/%d", dir, i, j)
+			}
+		}
+		if (g.Snapshot == nil) != (w.Snapshot == nil) {
+			t.Fatalf("%s: snapshot presence mismatch at %d", dir, i)
+		}
+		if w.Snapshot != nil {
+			if g.Snapshot.Meta.Index != w.Snapshot.Meta.Index || !bytes.Equal(g.Snapshot.Data, w.Snapshot.Data) || !bytes.Equal(g.Snapshot.Meta.Config, w.Snapshot.Meta.Config) {
+				t.Fatalf("%s: snapshot mismatch at %d", dir, i)
+			}
+		}
+	}
+}
+
+func TestTCPReconnect(t *testing.T) {
+	colB := newCollector()
+	var peerAddr atomic.Value
+	unreachable := make(chan struct{}, 8)
+	opts := Options{
+		ReconnectMin: 20 * time.Millisecond,
+		ReconnectMax: 50 * time.Millisecond,
+		OnUnreachable: func(c, n uint64) {
+			select {
+			case unreachable <- struct{}{}:
+			default:
+			}
+		},
+	}
+	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) {
+		return peerAddr.Load().(string), nil
+	}, opts)
+	if err := a.Start(nil); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	t.Cleanup(a.Stop)
+
+	b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := b.Start(colB.onMsg); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	addr1 := b.Addr()
+	peerAddr.Store(addr1)
+
+	msg := richMsg(wire.AppendEntries, 3, 1, 2, 42)
+	// first delivery
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := fastSend(t, a, 3, 2, []wire.Message{msg})
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initial connect never succeeded: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	colB.wait(t, 1, 3*time.Second)
+
+	stopAt := time.Now()
+	b.Stop()
+
+	// Bring B back on a fresh port immediately. The writer only notices the
+	// dead connection on its next write, so keep sending while waiting for
+	// OnUnreachable; the whole stop->redelivery budget is 2s (relaxed from
+	// the 1s doc target per contract note).
+	b2 := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := b2.Start(colB.onMsg); err != nil {
+		t.Fatalf("Start B2: %v", err)
+	}
+	t.Cleanup(b2.Stop)
+	peerAddr.Store(b2.Addr())
+
+	sawUnreachable := false
+	reDeadline := stopAt.Add(2 * time.Second)
+	for {
+		select {
+		case <-unreachable:
+			sawUnreachable = true
+		default:
+		}
+		if err := fastSend(t, a, 3, 2, []wire.Message{msg}); err != nil && !errors.Is(err, ErrUnreachable) && !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("unexpected Send error during reconnect: %v", err)
+		}
+		colB.mu.Lock()
+		n := len(colB.msgs)
+		colB.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(reDeadline) {
+			t.Fatalf("reconnect not completed within 2s of B.Stop (got %d msgs)", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-unreachable:
+		sawUnreachable = true
+	default:
+	}
+	if !sawUnreachable {
+		t.Log("OnUnreachable not observed (redial may have succeeded before a failed write)")
+	}
+	colB.mu.Lock()
+	got := colB.msgs[len(colB.msgs)-1]
+	colB.mu.Unlock()
+	if got.LogIndex != msg.LogIndex || got.From != msg.From {
+		t.Fatalf("redelivered message mismatch: %+v", got)
+	}
+}
+
+func TestTCPSendAfterStop(t *testing.T) {
+	boom := errors.New("resolve boom")
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "127.0.0.1:1", nil }, Options{})
+
+	msg := richMsg(wire.Heartbeat, 1, 1, 2, 1)
+	if err := tr.Send(1, 2, []wire.Message{msg}); !errors.Is(err, ErrStopped) {
+		t.Fatalf("Send before Start = %v, want ErrStopped", err)
+	}
+	if err := tr.Send(1, 2, nil); err != nil {
+		t.Fatalf("empty Send before Start = %v, want nil", err)
+	}
+	if err := tr.Start(nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := tr.Start(nil); err == nil {
+		t.Fatalf("second Start should fail")
+	}
+	tr.Stop()
+	tr.Stop() // idempotent, no panic
+	if tr.Addr() != "" {
+		t.Fatalf("Addr after Stop = %q, want empty", tr.Addr())
+	}
+	if err := tr.Send(1, 2, []wire.Message{msg}); !errors.Is(err, ErrStopped) {
+		t.Fatalf("Send after Stop = %v, want ErrStopped", err)
+	}
+	if err := tr.Send(1, 2, []wire.Message{}); err != nil {
+		t.Fatalf("empty Send after Stop = %v, want nil", err)
+	}
+	if err := tr.Start(nil); err == nil {
+		t.Fatalf("Start after Stop should fail")
+	}
+
+	// resolve error is wrapped with %w
+	tr2 := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) {
+		return "", fmt.Errorf("inner: %w", boom)
+	}, Options{})
+	if err := tr2.Start(nil); err != nil {
+		t.Fatalf("Start tr2: %v", err)
+	}
+	t.Cleanup(tr2.Stop)
+	err := tr2.Send(1, 2, []wire.Message{msg})
+	if err == nil || !errors.Is(err, boom) {
+		t.Fatalf("resolve error = %v, want errors.Is(boom)", err)
+	}
+
+	// New validation
+	if _, err := New("127.0.0.1:0", nil, Options{}); err == nil {
+		t.Fatalf("New with nil resolve should fail")
+	}
+	if _, err := New("", func(c, n uint64) (string, error) { return "", nil }, Options{}); err == nil {
+		t.Fatalf("New with empty addr should fail")
+	}
+	// Stop before Start is a no-op
+	tr3 := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", nil }, Options{})
+	tr3.Stop()
+}
+
+func TestTCPStopNoGoroutineLeak(t *testing.T) {
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	for round := 0; round < 2; round++ {
+		colA, colB := newCollector(), newCollector()
+		var addrA, addrB string
+		a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrB, nil }, Options{})
+		b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrA, nil }, Options{})
+		if err := a.Start(colA.onMsg); err != nil {
+			t.Fatalf("Start A: %v", err)
+		}
+		if err := b.Start(colB.onMsg); err != nil {
+			t.Fatalf("Start B: %v", err)
+		}
+		addrA, addrB = a.Addr(), b.Addr()
+		for i := uint64(0); i < 20; i++ {
+			if err := a.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, i)}); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			if err := b.Send(1, 1, []wire.Message{richMsg(wire.HeartbeatResp, 1, 2, 1, i)}); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+		}
+		colA.wait(t, 20, 5*time.Second)
+		colB.wait(t, 20, 5*time.Second)
+		a.Stop()
+		b.Stop()
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		var cur int
+		for {
+			cur = runtime.NumGoroutine()
+			if cur <= base {
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if cur > base+2 {
+			t.Fatalf("round %d: goroutines %d > baseline %d (+2 tolerance)", round, cur, base)
+		}
+		if cur > base {
+			t.Logf("round %d: goroutines %d vs baseline %d (within +2 noise tolerance)", round, cur, base)
+		}
+	}
+}
+
+func TestTCPQueueFull(t *testing.T) {
+	q := make(chan []wire.Message, 1)
+	msg := []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 1)}
+	if err := enqueue(q, msg); err != nil {
+		t.Fatalf("enqueue into empty queue: %v", err)
+	}
+	start := time.Now()
+	if err := enqueue(q, msg); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("enqueue into full queue = %v, want ErrQueueFull", err)
+	}
+	// 20ms 只为抓真阻塞实现（阻塞入队会无限等或等到 Stop），不为测调度延迟；
+	// 1ms 在 -race + 高负载下试过 3.97ms 误伤（ISSUE-43）。
+	if d := time.Since(start); d > 20*time.Millisecond {
+		t.Fatalf("enqueue on full queue blocked %v", d)
+	}
+	if len(q) != 1 {
+		t.Fatalf("full-queue enqueue mutated queue: len=%d", len(q))
+	}
+}
+
+func TestTCPBadFrameClosesConn(t *testing.T) {
+	col := newCollector()
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := tr.Start(col.onMsg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(tr.Stop)
+
+	conn, err := net.Dial("tcp", tr.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	// legal hello frame
+	var enc codec.Encoder
+	enc.U64(7)
+	enc.U64(99)
+	if err := codec.WriteFrame(conn, enc.Bytes()); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	// corrupt frame: valid length, garbage crc+payload
+	bad := make([]byte, 12)
+	bad[0], bad[1], bad[2], bad[3] = 0, 0, 0, 4 // payload len 4
+	// bytes 4..7 crc (wrong), 8..11 payload
+	if _, err := conn.Write(bad); err != nil {
+		t.Fatalf("write bad frame: %v", err)
+	}
+	// server must close the connection: reads hit EOF/error
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatalf("server did not close connection after bad frame")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("server kept connection open after bad frame (read timeout)")
+	}
+	col.mu.Lock()
+	n := len(col.msgs)
+	col.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("onMsg called %d times on bad-frame connection", n)
+	}
+
+	// a healthy second connection still works: raw dial + hello + real batch
+	conn2, err := net.Dial("tcp", tr.Addr())
+	if err != nil {
+		t.Fatalf("dial2: %v", err)
+	}
+	defer conn2.Close()
+	var enc2 codec.Encoder
+	enc2.U64(7)
+	enc2.U64(100)
+	if err := codec.WriteFrame(conn2, enc2.Bytes()); err != nil {
+		t.Fatalf("write hello2: %v", err)
+	}
+	good := richMsg(wire.Heartbeat, 7, 100, 1, 5)
+	if err := wire.WriteBatch(conn2, []wire.Message{good}); err != nil {
+		t.Fatalf("write batch2: %v", err)
+	}
+	got := col.wait(t, 1, 3*time.Second)
+	if got[0].LogIndex != 5 || got[0].From != 100 {
+		t.Fatalf("healthy connection message mismatch: %+v", got[0])
+	}
+}
