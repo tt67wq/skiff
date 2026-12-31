@@ -1,6 +1,6 @@
 # ISSUE-38 — TestFdNoLeakOnFailedOpen 没压到 closeFiles 多 fd 路径（坏的是首段）
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-6R 评审（`reviews/T-6-review.md` P3-1 @ `bf89a2c`）
 - **来源**: 评审
 - **关联 worker / 任务**: skiff-fx1 / T-6R
@@ -14,4 +14,7 @@
 
 ## 处置
 
-- [ ] 改损坏一个**中间非尾段**（≥3 段时坏第 2 段），Open 失败前已持有 ≥1 个句柄
+- [x] 改损坏一个**中间非尾段**（≥3 段时坏第 2 段），Open 失败前已持有 ≥1 个句柄
+
+
+_closed by T-11（评审 T-11R pass @ skiff-fx1 `d289921`、测试签核 T-11T pass @ skiff-fx1 `7437ce5`，交付 `120d37b` 合入 main_
