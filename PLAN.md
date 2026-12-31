@@ -252,7 +252,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 
 | 编号 | 问题 | 倾向 | 阻塞 |
 |---|---|---|---|
-| C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | 复用 `Hint` 字段装请求 ctx（ReadIndexResp 方向空闲）；心跳轮次不加字段，靠同 term 论证。备选：12 种消息全体加 `Context uint64`（改 L2 编码） | §1.4 / §3.5 定稿与 L5 对接 |
+| C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | **已定（2026-12-31，参照 dragonboat）**：复用 `Hint` 装 ctx，**不加字段、不改 L2 编码**。ctx = 每次读请求新生成的随机非零 `uint64`（deadline 归 L5，不上 wire）。语义：`ReadIndex.Hint = ctx`；leader 记 `readStatus{index, ctx, acks}`；`Heartbeat.Hint = 待确认读的 ctx`；`HeartbeatResp.Hint` 原样回显；`ReadIndexResp{LogIndex, Hint = s.ctx}`（回**请求自己的** ctx——dragonboat `handleReadIndexLeaderConfirmation` 回的是确认那轮心跳的 `m.Hint`，多 ctx 被一次 confirm 放行时老请求会收错 ctx，别学）；follower 转发 `ReadIndex` 时原样带 Hint。写进 `docs/L2.md` §3.3（Hint 在 4 种消息里的含义）与 L3 §3.5。dragonboat 参照：`raftpb.SystemCtx{Low,High}` 拆进 `Message.Hint/HintHigh`（`request.go` `pendingReadIndex.genCtx`、`internal/raft/readindex.go`、`raft.go` `handleLeaderReadIndex`/`handleHeartbeatMessage`/`handleLeaderHeartbeatResp`） | §1.4 / §3.5 定稿与 L5 对接 |
 | C2 | AddNode 要不要要求新节点先追平 | leader 拒绝未追平的 Add（`match >= lastIndex - CatchUpEntries` 才接受，客户端重试）；备选 learner 中间态（超 scope） | §3.7 Add 路径与成员变更用例 |
 | C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
 | C4 | D5「不碰 IO」字面界定 | 修订为「无副作用 / 无时钟 / 无 goroutine，允许只读查询」（LogView 走只读 wal）；备选严格无 IO → L4 预灌结果 | §2.2 边界成立性（不认可则 §3.3/§3.2 改形态） |
@@ -272,7 +272,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 
 | 编号 | 问题 | 修法 |
 |---|---|---|
-| P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | 记 readStatus 时打单调水位（广播序号 / 发心跳的 tick），只计水位之后到达的 resp |
+| P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | **已定（2026-12-31，同 C1 机制）**：ctx 回显当轮次锚点，不加水水位/轮次号。`readIndex.pending` 用 `map[ctx]*readStatus`；只计 `HeartbeatResp{Hint == 该 ctx}` 的 ack；旧轮 resp 带旧 ctx 或 0 → pending 查不到 → 不计；放行后从 pending 删；退位清空 pending。dragonboat `internal/raft/readindex.go` `confirm(ctx, from, quorum)` 同构 |
 | P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | 统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式，I5 补断言 |
 | P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | 写明：follower 收心跳重设 electionDeadline；leader 收 resp 置 recentActive、每 ElectionTick 清窗；或首版删掉 |
 | P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | Effect 加 `Snapshot *wire.Snapshot`（或 Reset 必填 Meta+Data），注释写死 L4 执行序 |
@@ -305,3 +305,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v13：§11.1 记录 L3 待决清单（C1–C5、CR-1..5、P2-1..4、老 ISSUE 3/4/5/21/37），拍板后才开始 L3
 - 2026-12-31 v14：wire 协议加版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本内只许在消息尾部追加字段，不兼容改动必须升版本）+ hello 帧带版本（不符 `wire.ErrVersion` 拒连）；`docs/L2.md` §3.1/§3.2/§5.1/§9 同步
 - 2026-12-31 v15：磁盘格式加版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 帧头部 `uvarint FormatVersion=1`，不符返 `storage.ErrVersion`（快照 `List`/`Open` 上抛不跳过）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
+- 2026-12-31 v16：§11.1 拍板 C1 与 P2-1——ReadIndex 复用 `Hint` 装 ctx（不加字段、不改 L2 编码），`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显，ctx 回显即轮次锚点（参照 dragonboat，回包必须回请求自己的 ctx）
