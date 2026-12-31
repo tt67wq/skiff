@@ -86,6 +86,10 @@ type LogStore interface {
 	FirstIndex() uint64
 	// Last returns the last index and term; ok is false for a fresh empty log.
 	Last() (index, term uint64, ok bool)
+	// Close releases the log's resources and is idempotent. After Close,
+	// Append/Sync/Read/Term/TruncateAfter/CompactBefore/Reset return an
+	// error, FirstIndex returns 0 and Last returns (0, 0, false). memstore
+	// and wal share this closed contract (ISSUE-19 / ISSUE-40).
 	Close() error
 }
 

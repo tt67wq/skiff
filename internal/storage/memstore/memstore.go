@@ -16,8 +16,16 @@ import (
 // ErrInjected is returned by a fault hook.
 var ErrInjected = errors.New("memstore: injected fault")
 
+// errClosed is returned by every operation on a closed Log (ISSUE-40),
+// mirroring wal's closed contract (ISSUE-19).
+var errClosed = errors.New("memstore: log is closed")
+
 // Log is an in-memory storage.LogStore.
 type Log struct {
+	// closed is set by Close. Every operation afterwards fails (or reports
+	// the zero position), matching wal (ISSUE-19 / ISSUE-40).
+	closed bool
+
 	entries     map[uint64]storage.Entry
 	firstIndex  uint64
 	lastIndex   uint64
@@ -50,6 +58,9 @@ func NewLog() *Log {
 
 // Append implements storage.LogStore.
 func (l *Log) Append(entries []storage.Entry) error {
+	if l.closed {
+		return errClosed
+	}
 	l.appendCalls++
 	if l.FailAppendN > 0 && l.appendCalls == l.FailAppendN {
 		return ErrInjected
@@ -89,6 +100,9 @@ func (l *Log) nextIndex() uint64 {
 
 // Sync implements storage.LogStore.
 func (l *Log) Sync() error {
+	if l.closed {
+		return errClosed
+	}
 	l.syncCalls++
 	if l.FailSyncN > 0 && l.syncCalls == l.FailSyncN {
 		return ErrInjected
@@ -98,6 +112,9 @@ func (l *Log) Sync() error {
 
 // Read implements storage.LogStore.
 func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
+	if l.closed {
+		return nil, errClosed
+	}
 	if !l.hasPosition || from > l.lastIndex || from > to {
 		return nil, nil
 	}
@@ -124,6 +141,9 @@ func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
 
 // Term implements storage.LogStore.
 func (l *Log) Term(index uint64) (uint64, error) {
+	if l.closed {
+		return 0, errClosed
+	}
 	if !l.hasPosition || index > l.lastIndex {
 		return 0, storage.ErrNotFound
 	}
@@ -145,6 +165,9 @@ func (l *Log) Term(index uint64) (uint64, error) {
 
 // TruncateAfter implements storage.LogStore.
 func (l *Log) TruncateAfter(last uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	l.truncCalls++
 	if l.FailTruncN > 0 && l.truncCalls == l.FailTruncN {
 		return ErrInjected
@@ -187,6 +210,9 @@ func (l *Log) TruncateAfter(last uint64) error {
 
 // CompactBefore implements storage.LogStore.
 func (l *Log) CompactBefore(boundary uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	if !l.hasPosition || boundary <= l.firstIndex {
 		return nil
 	}
@@ -202,6 +228,9 @@ func (l *Log) CompactBefore(boundary uint64) error {
 
 // Reset implements storage.LogStore.
 func (l *Log) Reset(index, term uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	l.entries = make(map[uint64]storage.Entry)
 	l.firstIndex = index + 1
 	l.lastIndex = index
@@ -213,16 +242,29 @@ func (l *Log) Reset(index, term uint64) error {
 	return nil
 }
 
-// FirstIndex implements storage.LogStore.
-func (l *Log) FirstIndex() uint64 { return l.firstIndex }
+// FirstIndex implements storage.LogStore. It returns 0 on a closed Log.
+func (l *Log) FirstIndex() uint64 {
+	if l.closed {
+		return 0
+	}
+	return l.firstIndex
+}
 
-// Last implements storage.LogStore.
+// Last implements storage.LogStore. It returns (0, 0, false) on a closed Log.
 func (l *Log) Last() (uint64, uint64, bool) {
+	if l.closed {
+		return 0, 0, false
+	}
 	return l.lastIndex, l.lastTerm, l.hasPosition
 }
 
-// Close implements storage.LogStore.
-func (l *Log) Close() error { return nil }
+// Close implements storage.LogStore. It is idempotent; afterwards every
+// operation fails and FirstIndex/Last report the zero position (ISSUE-40,
+// same contract as wal, ISSUE-19).
+func (l *Log) Close() error {
+	l.closed = true
+	return nil
+}
 
 // Snapshot is an in-memory storage.SnapshotStore.
 type Snapshot struct {
