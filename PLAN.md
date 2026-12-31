@@ -83,21 +83,20 @@ type StateMachine interface {
               ↙         ↓          ↘
    L1  WAL + 快照   L3  Raft 核心   L2  消息 + TCP 传输
               ↘         ↓          ↙
-                 L0  原语（编码 / 原子文件 / 时钟）
+                 L0  原语（编码 / 原子文件）
 ```
 
 构建顺序：**L0 → L1 → L2 → L3 → L4 → L5 → L6 → L7**。
 每一层都有独立的接口契约与完成定义；下层没通过 DoD 不往上走。
 
-### L0 原语层 — `internal/codec` `internal/fileutil` `internal/clock`（~500 行）
+### L0 原语层 — `internal/codec` `internal/fileutil`（~450 行，细节见 `docs/L0.md`）
 
-三个包，**零业务概念**（不知道 Raft），所有上层共用。
+两个包，**零业务概念**（不知道 Raft），所有上层共用。
 
 | 包 | 文件 | 内容 | 谁用 |
 |---|---|---|---|
-| internal/codec | encoder.go / decoder.go / frame.go | 带 tag 的字节读写器、帧格式、CRC32C | WAL、快照、wire |
+| internal/codec | encoder.go / decoder.go / frame.go / errors.go | 位置型字节读写器、帧格式、CRC32C | WAL、快照、wire |
 | internal/fileutil | atomic.go / fs.go | 原子写、SyncDir、临时文件、截尾 | WAL、快照、meta |
-| internal/clock | clock.go / fake.go | ticker 抽象 + fake 实现 | L4 驱动、测试 |
 
 **codec**
 - `Encoder`：`U64 / U32 / Bytes / String / Bool`（内部走 `binary.AppendUvarint`）
@@ -112,14 +111,8 @@ type StateMachine interface {
 - `TempFile(dir, pattern)`：唯一临时名
 - `TruncateTail(f, size)`：恢复时砍掉坏尾巴
 
-**clock**
-```go
-type Ticker interface { C() <-chan time.Time; Stop() }
-type Clock interface  { NewTicker(time.Duration) Ticker; Now() time.Time }
-```
-另给 `clock.Fake`：`Advance(d)` 手动触发，测试驱动 tick 用。
-
 **不在 L0**：索引/缓存（L1）、连接/重试（L2）、日志/指标、ID 生成（L5 里用 crypto/rand 三行搞定）。
+时钟抽象也不要：L4 驱动的 tick 通道构造时注入（生产传 `time.Ticker.C`，测试传自己的 chan）。
 
 - DoD：round-trip fuzz 1 万次通过；随机垃圾输入不 panic；`len=0xFFFFFFFF` 被拒；
   模拟崩溃（只写 tmp 不 rename）→ 文件不可见；坏尾巴能被识别并截掉。
@@ -294,3 +287,4 @@ type Clock interface  { NewTicker(time.Duration) Ticker; Now() time.Time }
 - 2026-12-30 初稿：目标、非目标、API 草案、决策、里程碑（v0）
 - 2026-12-30 v1：改为自下而上分层（L0–L7），每层给接口契约与 DoD，里程碑对齐层次
 - 2026-12-30 v2：展开 L0 明细（三个包的清单、接口、DoD）
+- 2026-12-30 v3：L0 细节落盘到 docs/L0.md；砍掉 clock 包（tick 通道注入）
