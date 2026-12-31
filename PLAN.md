@@ -103,7 +103,7 @@ type StateMachine interface {
 
 - 职责：term / votedFor / 角色、**PreVote 预投票**、日志内存索引、复制进度 tracker、选举与心跳、
   日志匹配与提交规则（**只提交当前 term**）、快照触发判定、单步成员变更、ReadIndex 状态。
-- 关键设计：**纯函数式状态机**，不碰 IO、不碰时钟、不起 goroutine：
+- 关键设计：**纯函数式状态机**，不做 IO 副作用（只读 `LogView` 查询除外，C4）、不碰时钟、不起 goroutine：
   ```go
   type State struct{ ... }
   func NewState(cfg Config, peers map[uint64]string) *State
@@ -151,7 +151,7 @@ type StateMachine interface {
 | D2 | 日志存储 | 自写分段 WAL，不引 pebble | 零依赖；Raft 日志是纯顺序访问，LSM 用不上 |
 | D3 | 编码 | 手写 varint + tag | 去掉 6k 行生成代码 |
 | D4 | 并发模型 | 每 group 单 goroutine + channel | 简单、无锁；性能后置 |
-| D5 | Raft 核心形态 | 纯函数：`Step/Tick → []Effect` | 可确定性测试，IO 与算法彻底分离 |
+| D5 | Raft 核心形态 | 纯函数：`Step/Tick → []Effect`（无副作用、无时钟、无 goroutine；允许经只读 `LogView` 查询，界定见 §11.1 C4） | 可确定性测试，IO 副作用与算法彻底分离 |
 | D6 | 成员变更 | 一次一个节点，串行生效 | 不做 joint consensus，但保证单步安全 |
 | D7 | 提交规则 | 只提交当前 term 的条目 | Raft 论文 §5.4.2，经典坑 |
 | D8 | 读 | ReadIndex + 心跳确认多数派 | 不依赖时钟 |
@@ -255,7 +255,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 | C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | **已定（2026-12-31，参照 dragonboat）**：复用 `Hint` 装 ctx，**不加字段、不改 L2 编码**。ctx = 每次读请求新生成的随机非零 `uint64`（deadline 归 L5，不上 wire）。语义：`ReadIndex.Hint = ctx`；leader 记 `readStatus{index, ctx, acks}`；`Heartbeat.Hint = 待确认读的 ctx`；`HeartbeatResp.Hint` 原样回显；`ReadIndexResp{LogIndex, Hint = s.ctx}`（回**请求自己的** ctx——dragonboat `handleReadIndexLeaderConfirmation` 回的是确认那轮心跳的 `m.Hint`，多 ctx 被一次 confirm 放行时老请求会收错 ctx，别学）；follower 转发 `ReadIndex` 时原样带 Hint。写进 `docs/L2.md` §3.3（Hint 在 4 种消息里的含义）与 L3 §3.5。dragonboat 参照：`raftpb.SystemCtx{Low,High}` 拆进 `Message.Hint/HintHigh`（`request.go` `pendingReadIndex.genCtx`、`internal/raft/readindex.go`、`raft.go` `handleLeaderReadIndex`/`handleHeartbeatMessage`/`handleLeaderHeartbeatResp`） | §1.4 / §3.5 定稿与 L5 对接 |
 | C2 | AddNode 要不要要求新节点先追平 | **已定（2026-12-31，不设守卫）**：AddNode 立即生效——leader 应用后 `setRemote(new, match=0, next=lastIndex+1)`，新节点立刻进 quorum，靠正常复制/`InstallSnapshot` 追平；**不做追平守卫、不加 observer/learner 角色**（`match >= lastIndex - CatchUpEntries` 的守卫行不通：非成员收不到复制，match 永远是 0）。参照 dragonboat 默认行为（`internal/raft/raft.go` `addNode`；它另有 observer 角色走「先观察者追平再转正」，skiff 首版不做）。风险与运维注记写进 L3 §3.7 / §6：追平慢或不可达的新节点会立即拉高 quorum、降可用性；调用方应先确保新节点已启动可达再 Add。一次只允许一个 pending 成员变更、被移除节点不得加回 | §3.7 Add 路径与成员变更用例 |
 | C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
-| C4 | D5「不碰 IO」字面界定 | 修订为「无副作用 / 无时钟 / 无 goroutine，允许只读查询」（LogView 走只读 wal）；备选严格无 IO → L4 预灌结果 | §2.2 边界成立性（不认可则 §3.3/§3.2 改形态） |
+| C4 | D5「不碰 IO」字面界定 | **已定（2026-12-31，按倾向 (a)）**：D5 修订为「**无副作用、无时钟、无 goroutine；允许对 L4 拥有的状态做只读查询**」。L3 持只读 `LogView` 接口（`FirstIndex/LastIndex/Term/Entries`），L4 用 wal 包适配器注入（`Term`→`LogStore.Term`、`Entries`→`LogStore.Read`、快照点 term 由 wal position 记录回答），测试用内存实现；**日志的一切修改只经 Effect 发生**。拒绝 (b)：Step 要查哪些 index 取决于消息内容，L4 预灌等于复刻 L3 判断逻辑。参照 dragonboat 的只读 `Log` 接口 / etcd/raft `Storage` 同构 | §2.2 边界定稿（§3.3 Hint 扫描、§3.2 日志新旧比较照草案写） |
 | C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | 增补 `EffectReset` | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
 
 **B. 评审新增待确认（CR-1..CR-5）**
@@ -307,3 +307,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v15：磁盘格式加版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 帧头部 `uvarint FormatVersion=1`，不符返 `storage.ErrVersion`（快照 `List`/`Open` 上抛不跳过）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
 - 2026-12-31 v16：§11.1 拍板 C1 与 P2-1——ReadIndex 复用 `Hint` 装 ctx（不加字段、不改 L2 编码），`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显，ctx 回显即轮次锚点（参照 dragonboat，回包必须回请求自己的 ctx）
 - 2026-12-31 v17：§11.1 拍板 C2——AddNode 不设追平守卫，立即给投票权，靠正常复制/快照追平（同 dragonboat 默认，不加 observer/learner 角色）
+- 2026-12-31 v18：§11.1 拍板 C4——D5 界定为「无副作用、无时钟、无 goroutine；允许经只读 LogView 做只读查询」，D5 决策表与 §3 L3 描述同步
