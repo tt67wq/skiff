@@ -33,3 +33,13 @@ grep -rn '"os"' --include='*.go' internal/ | grep -v _test
 
 - T-3（P3-5）记录同一 `os` 直调问题，并指出其影响：无法用内存盘注入 IO 错误。
 - T-1 P2-3 记录同一 `os` 直调越界。
+
+
+## T-9 评审补充（L0 视角，`reviews/T-9-contract.md`）
+
+- `git grep '"os"' -- '*.go' | grep -v _test`：wal/snapshot/meta 三包 **18 处**直接 os 调用（ReadDir/OpenFile/Open/Remove/ReadFile）。
+- 根因（L0 视角）：fileutil 的 API 面只收敛了**写/持久化**路径，读目录/开文件/删文件没有封装 → 上层必然绕过；且 `fileutil.Truncate`/`TempFile` 全仓**零调用**。
+- 二选一：
+  1. fileutil 补 `ReadDir/Open/OpenFile/Remove/ReadFile` 薄封装 + 把 Truncate 改成句柄版 → D12 字面成立；
+  2. 修订 D12 措辞为「文件系统**写/持久化**原语只在 fileutil；只读与删除可直接 os」，并删掉零调用的 Truncate/TempFile 或给它们找到真实用途。
+- 评审倾向方案 2（成本低、诚实）；方案 1 收益是未来 VFS 替换面完整。**待用户拍板。**
