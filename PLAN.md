@@ -117,22 +117,28 @@ type StateMachine interface {
 - DoD：round-trip fuzz 1 万次通过；随机垃圾输入不 panic；`len=0xFFFFFFFF` 被拒；
   模拟崩溃（只写 tmp 不 rename）→ 文件不可见；坏尾巴能被识别并截掉。
 
-### L1 存储层 — `internal/wal` `internal/snapshot` `internal/meta`（~900 行）
+### L1 存储层 — `internal/storage` `internal/wal` `internal/snapshot` `internal/meta`（~1000 行，细节见 `docs/L1.md`）
 
 - 职责：分段预写日志（append / read range / 冲突截断 / 前缀压缩 / 重启恢复）、
-  快照文件读写（临时文件 + 原子替换）、元数据文件（term / votedFor / commitIndex）。
+  快照文件读写（临时文件 + 原子替换）、元数据文件（term / vote / commit）。
 - 接口：
   ```go
   type LogStore interface {           // 只认 index/term 数字，不懂 Raft
-      Append(entries []Entry, sync bool) error
+      Append(entries []Entry) error       // 只写页缓存
+      Sync() error                        // 单独刷盘（便于批量）
       Read(from, to uint64) ([]Entry, error)
-      TruncateAfter(index uint64) error     // 冲突覆盖
-      CompactBefore(index uint64) error     // 快照后砍前缀
+      Term(index uint64) (uint64, error)
+      TruncateAfter(last uint64) error    // 冲突覆盖
+      CompactBefore(boundary uint64) error// 快照后砍前缀
+      Reset(index, term uint64) error     // 装完快照后清空日志
+      FirstIndex() uint64
       Last() (index, term uint64, ok bool)
+      Close() error
   }
-  type SnapshotStore interface { Save(meta, data) error; Load() (meta, data, error); KeepOnly(index) error }
-  type MetaStore interface { Save(Meta) error; Load() (Meta, bool, error) }
+  type SnapshotStore interface { Save(meta, func(io.Writer) error) error; Open() (meta, io.ReadCloser, bool, error); List(); KeepOnly(index) error }
+  type MetaStore interface { Save(HardState) error; Load() (HardState, bool, error) }
   ```
+- 内存实现 `internal/storage/memstore`（带故障注入钩子）供上层测试。
 - DoD：随机写 10 万条 → 重启读回一致；断点截断可自愈；`Append+fsync` 延迟基准留档。
 
 ### L2 消息与传输层 — `internal/wire` `internal/transport`（~800 行）
@@ -214,12 +220,14 @@ type StateMachine interface {
 ## 5. 磁盘布局
 
 ```
-<data-dir>/
-  wal/<clusterID>/<nodeID>/000001.seg          # 分段日志（约 64 MiB 一段）
-  wal/<clusterID>/<nodeID>/state.json          # 任期/投票/commitIndex（原子替换）
-  snapshot/<clusterID>/<nodeID>/<index>.snap   # 快照数据
-  snapshot/<clusterID>/<nodeID>/<index>.meta   # 快照元数据（index/term/成员）
+<data-dir>/<clusterID>-<nodeID>/
+    wal/000001.seg                             # 分段日志（约 64 MiB 一段）
+    wal/000002.seg
+    snapshot/0000000000000100.snap             # 快照：首个帧是 meta，后面是状态机数据
+    state                                      # HardState：term / vote / commit（原子替换）
 ```
+
+快照 meta 内嵌在 `.snap` 文件里（首帧），不再单独有 `.meta` 文件——meta 与数据同一次原子替换。
 
 恢复顺序：读 state → 读最新快照 → 装载状态机 → 重放快照之后的日志 → 恢复 commitIndex。
 
@@ -291,3 +299,4 @@ type StateMachine interface {
 - 2026-12-30 v3：L0 细节落盘到 docs/L0.md；砍掉 clock 包（tick 通道注入）
 - 2026-12-30 v4：L0 已实现（internal/codec + internal/fileutil），P0 完成
 - 2026-12-30 v5：新增 D12（不做 VFS，可替换边界放 L1 接口）
+- 2026-12-30 v6：L1 细节落盘 docs/L1.md；Append/Sync 拆分；磁盘布局改为每节点一目录，快照 meta 内嵌
