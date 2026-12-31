@@ -304,3 +304,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v12：L2 完成（wire + transport TCP + mem + fault；T-18..T-24）；L3 设计草案（`hold/l3-draft`，482 行）待 C1..C5/CR-1..5 拍板后落盘
 - 2026-12-31 v13：§11.1 记录 L3 待决清单（C1–C5、CR-1..5、P2-1..4、老 ISSUE 3/4/5/21/37），拍板后才开始 L3
 - 2026-12-31 v14：wire 协议加版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本内只许在消息尾部追加字段，不兼容改动必须升版本）+ hello 帧带版本（不符 `wire.ErrVersion` 拒连）；`docs/L2.md` §3.1/§3.2/§5.1/§9 同步
+- 2026-12-31 v15：磁盘格式加版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 帧头部 `uvarint FormatVersion=1`，不符返 `storage.ErrVersion`（快照 `List`/`Open` 上抛不跳过）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
