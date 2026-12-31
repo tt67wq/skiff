@@ -91,11 +91,38 @@ type StateMachine interface {
 
 ### L0 原语层 — `internal/codec` `internal/fileutil` `internal/clock`（~500 行）
 
-- 职责：varint/tag 编解码、校验和（CRC32C）、**原子写文件**（tmp → fsync → rename → 目录 fsync）、
-  尾部损坏检测与截断、tick 时钟抽象（真实 ticker / 测试可控）。
-- 接口：最小字节读写器；`AtomicWrite(path, data)`；`Tick(interval) <-chan struct{}`。
-- **不依赖任何业务概念**（不知道 Raft）。
-- DoD：编解码 round-trip fuzz 1 万次通过；写到一半的文件能被恢复逻辑识别并截掉尾巴。
+三个包，**零业务概念**（不知道 Raft），所有上层共用。
+
+| 包 | 文件 | 内容 | 谁用 |
+|---|---|---|---|
+| internal/codec | encoder.go / decoder.go / frame.go | 带 tag 的字节读写器、帧格式、CRC32C | WAL、快照、wire |
+| internal/fileutil | atomic.go / fs.go | 原子写、SyncDir、临时文件、截尾 | WAL、快照、meta |
+| internal/clock | clock.go / fake.go | ticker 抽象 + fake 实现 | L4 驱动、测试 |
+
+**codec**
+- `Encoder`：`U64 / U32 / Bytes / String / Bool`（内部走 `binary.AppendUvarint`）
+- `Decoder`：对应读取；**所有长度字段先做上限校验**（默认 max 64 MiB），防恶意长度 OOM
+- 帧：`len(4) | crc32c(4) | payload`；`WriteFrame` / `ReadFrame(maxLen)` / `ScanFrame`
+- 错误可区分：`ErrShort`（截断）/ `ErrCorrupt`（校验和不对）/ `ErrTooLarge`
+
+**fileutil**
+- `AtomicWrite(path, data)`：tmp → fsync → rename → fsync(dir)
+- `AtomicWriteStream(path, fn)`：流式版，大快照不攒内存
+- `SyncDir(dir)`、`MkdirAll(dir)`、`Exists(path)`
+- `TempFile(dir, pattern)`：唯一临时名
+- `TruncateTail(f, size)`：恢复时砍掉坏尾巴
+
+**clock**
+```go
+type Ticker interface { C() <-chan time.Time; Stop() }
+type Clock interface  { NewTicker(time.Duration) Ticker; Now() time.Time }
+```
+另给 `clock.Fake`：`Advance(d)` 手动触发，测试驱动 tick 用。
+
+**不在 L0**：索引/缓存（L1）、连接/重试（L2）、日志/指标、ID 生成（L5 里用 crypto/rand 三行搞定）。
+
+- DoD：round-trip fuzz 1 万次通过；随机垃圾输入不 panic；`len=0xFFFFFFFF` 被拒；
+  模拟崩溃（只写 tmp 不 rename）→ 文件不可见；坏尾巴能被识别并截掉。
 
 ### L1 存储层 — `internal/wal` `internal/snapshot` `internal/meta`（~900 行）
 
@@ -266,3 +293,4 @@ type StateMachine interface {
 
 - 2026-12-30 初稿：目标、非目标、API 草案、决策、里程碑（v0）
 - 2026-12-30 v1：改为自下而上分层（L0–L7），每层给接口契约与 DoD，里程碑对齐层次
+- 2026-12-30 v2：展开 L0 明细（三个包的清单、接口、DoD）
