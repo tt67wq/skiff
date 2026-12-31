@@ -10,12 +10,7 @@
 // payload (no shared backing with the caller's buffer).
 package wire
 
-import (
-	"errors"
-	"io"
-
-	"github.com/tt67wq/skiff/internal/storage"
-)
+import "github.com/tt67wq/skiff/internal/storage"
 
 // MessageType identifies the kind of a Message (docs/L2.md §1).
 type MessageType uint8
@@ -72,23 +67,3 @@ type Snapshot struct {
 	Meta storage.SnapshotMeta
 	Data []byte
 }
-
-var errNotImplemented = errors.New("wire: not implemented")
-
-// WriteBatch validates every message, then writes msgs as frames of at most
-// MaxBatchMsgs messages each. An empty slice is a no-op (no frame written).
-// On a validation error nothing is written.
-func WriteBatch(w io.Writer, msgs []Message) error { return errNotImplemented }
-
-// ReadBatch reads one batch frame. maxLen <= 0 selects codec.MaxFrameSize;
-// larger values are clamped to it. A count==0 batch yields a non-nil empty
-// slice.
-func ReadBatch(r io.Reader, maxLen int) ([]Message, error) { return nil, errNotImplemented }
-
-// EncodeBatch encodes the batch payload (uvarint count | count × message).
-// It does not frame, split or check size limits; encoding cannot fail.
-func EncodeBatch(msgs []Message) []byte { return nil }
-
-// DecodeBatch decodes a batch payload. Malformed input yields codec.ErrShort,
-// codec.ErrCorrupt or codec.ErrTooLarge; returned byte slices are copies.
-func DecodeBatch(payload []byte) ([]Message, error) { return nil, errNotImplemented }
