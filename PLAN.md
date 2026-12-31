@@ -209,6 +209,7 @@ type StateMachine interface {
 | D9 | 快照 | 全量写临时文件再原子改名 | 无分片、无压缩 |
 | D10 | 持久化顺序 | 日志 fsync 先于应答/发消息 | 真正确认语义 |
 | D11 | 传输 | TCP，长度前缀帧，消息打包 | 首版不做 TLS |
+| D12 | 不做 VFS | 可替换边界放 L1 的 store 接口（`LogStore`/`SnapshotStore`/`MetaStore`）；`os` 调用只允许出现在 `internal/fileutil` | 换文件系统不是真需求（Raft 依赖 fsync/原子 rename，NFS/S3 给不了）；VFS 的 15 个方法会扩散到上层。故障注入走 store 层 wrapper，内存盘用 `memstore` 实现 L1 接口 |
 
 ## 5. 磁盘布局
 
@@ -289,3 +290,4 @@ type StateMachine interface {
 - 2026-12-30 v2：展开 L0 明细（三个包的清单、接口、DoD）
 - 2026-12-30 v3：L0 细节落盘到 docs/L0.md；砍掉 clock 包（tick 通道注入）
 - 2026-12-30 v4：L0 已实现（internal/codec + internal/fileutil），P0 完成
+- 2026-12-30 v5：新增 D12（不做 VFS，可替换边界放 L1 接口）
