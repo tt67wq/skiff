@@ -1,6 +1,6 @@
 # ISSUE-1 — memstore 丢失 Reset 位置语义，与 wal 不一致
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
 - **发现时间**: 2026-12-31T10:30:00Z
 - **来源**: 评审
@@ -37,8 +37,8 @@ L3/L4 用 memstore 写的测试与真实 wal 行为分叉（日志匹配 `prevLo
 
 ## 处置
 
-- [ ] 修 memstore：Reset 后保留位置标记语义（Term / TruncateAfter 与 wal 一致）
-- [ ] 补测试：Reset + Append + Term(posIndex) / TruncateAfter(posIndex)
+- [x] 修 memstore：Reset 后保留位置标记语义（Term / TruncateAfter 与 wal 一致）
+- [x] 补测试：Reset + Append + Term(posIndex) / TruncateAfter(posIndex)
 
 
 ## 备注
@@ -46,3 +46,6 @@ L3/L4 用 memstore 写的测试与真实 wal 行为分叉（日志匹配 `prevLo
 - T-3（`reviews/T-3-tests.md` @ `734e8ad`）独立复现同一问题（P2-2），并指出文档 §10 调整 1 未同步 memstore。
 - T-1（`reviews/T-1-correctness.md` @ `5965996`）P1-1 独立复现同一分歧。
 - T-4R（F4）记录：T-4 把 wal 的 `hasPosMarker` 改成 `lastIndex > 0`，`Reset(0,0)` 后 `Term(0)` 变 `(0, ErrNotFound)`，memstore 仍返回 `(0,nil)` —— 分叉面又添一例，随 memstore 对齐任务一并处理。
+
+
+_closed by T-5（评审 T-5R pass + 测试签核 T-5T pass @ 6c7c1fa）_

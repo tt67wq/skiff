@@ -1,6 +1,6 @@
 # ISSUE-6 — memstore 返回共享底层数组，调用方可改坏存储内容
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
 - **发现时间**: 2026-12-31T10:30:00Z
 - **来源**: 评审
@@ -20,5 +20,8 @@
 
 ## 处置
 
-- [ ] Read/Open/List 返回深拷贝
+- [x] Read/Open/List 返回深拷贝
 - T-1 P2-6 独立复现（`TestProbeMemReadAliasing` / `TestProbeMemSnapshotAliasing`）。
+
+
+_closed by T-5（评审 T-5R pass + 测试签核 T-5T pass @ 6c7c1fa）_

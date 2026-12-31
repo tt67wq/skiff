@@ -18,3 +18,6 @@
 
 - [x] memstore Read 缺 index 跳过（与 wal 一致），在 `t5_coverage_test.go` 钉住
 - 修复提交：`6c7c1fa`
+
+
+_closed by T-5（评审 T-5R pass + 测试签核 T-5T pass @ 6c7c1fa）_
