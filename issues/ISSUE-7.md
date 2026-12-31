@@ -17,3 +17,4 @@
 ## 处置
 
 - [ ] 把 `index > 0` 写进 `SnapshotStore.Save` 注释，memstore 同样校验
+- T-1 P3-4 复现 `FailSaveN` 钩子在执行前就返回（注释称「写一半失败」），并确认 `Save(Index:0)` 双实现不一致。

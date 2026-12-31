@@ -44,3 +44,4 @@ L3/L4 用 memstore 写的测试与真实 wal 行为分叉（日志匹配 `prevLo
 ## 备注
 
 - T-3（`reviews/T-3-tests.md` @ `734e8ad`）独立复现同一问题（P2-2），并指出文档 §10 调整 1 未同步 memstore。
+- T-1（`reviews/T-1-correctness.md` @ `5965996`）P1-1 独立复现同一分歧。

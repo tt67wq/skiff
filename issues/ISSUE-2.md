@@ -46,3 +46,4 @@ follower 冲突回退到快照点是合法调用序列 → 进程崩溃。次生
 
 - [ ] 修 `TruncateAfter`：position 段已被压缩时返回 `ErrCompacted`（或重建位置标记），不 panic
 - [ ] 补测试：上述序列 + 重启后复验
+- T-1 P1-2（ISSUE-18）指出同源的「position 段被压缩」问题：不 panic 的合法路径也会在重启后丢 `Term(快照点)`。

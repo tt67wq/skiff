@@ -21,3 +21,4 @@
 ## 处置
 
 - [ ] Read/Open/List 返回深拷贝
+- T-1 P2-6 独立复现（`TestProbeMemReadAliasing` / `TestProbeMemSnapshotAliasing`）。

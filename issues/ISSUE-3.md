@@ -29,3 +29,4 @@ memstore 的 Append 是先全量校验再整体落 map（失败即全无）—�
 
 - [ ] 在接口注释写明失败语义（部分前缀 / 全无），并让 memstore 与之一致
 - [ ] 或实现整批回滚
+- T-1 P3-2 独立复现同一现象（`TestProbeAppendPartial`）。

@@ -32,3 +32,4 @@ grep -rn '"os"' --include='*.go' internal/ | grep -v _test
 ## 备注
 
 - T-3（P3-5）记录同一 `os` 直调问题，并指出其影响：无法用内存盘注入 IO 错误。
+- T-1 P2-3 记录同一 `os` 直调越界。
