@@ -1,7 +1,8 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：草案 v1 · 2026-12-30 · 待确认项见 §10
+> 状态：v8 · 2026-12-30 · 待确认项见 §11
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
+> **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 
 ## 0. 一句话
 
@@ -21,11 +22,11 @@ skiff 用 Go 重写**最小功能集合**的多 group Raft 共识库：
 - 成员变更：单次一个的 AddNode / RemoveNode
 - 首版零第三方依赖（只用标准库）
 
-### 非目标（明确不做）
+### 非目标（明确不做，新增需同意）
 
 | 砍掉 | 理由 |
 |---|---|
-| gossip / memberlist | 地址由配置静态给出；同时去掉一条重依赖 |
+| gossip / memberlist | 地址由配置静态给出 |
 | witness / observer 节点 | 只做 voter |
 | protobuf 生成代码 | 手写 varint 编码，消息种类 ~12 种 |
 | 压缩（snappy） | 日志与快照不压缩 |
@@ -41,17 +42,14 @@ skiff 用 Go 重写**最小功能集合**的多 group Raft 共识库：
 package skiff
 
 type Host struct{ ... }
-
 func NewHost(cfg HostConfig) (*Host, error)
 func (h *Host) Close() error
 func (h *Host) StartCluster(cfg ClusterConfig) error
 func (h *Host) StopCluster(clusterID, nodeID uint64) error
-
 func (h *Host) Propose(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) ProposeSession(ctx context.Context, clusterID uint64, s *Session, cmd []byte) (Result, error)
 func (h *Host) SyncRead(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) StaleRead(clusterID uint64, cmd []byte) (Result, error)
-
 func (h *Host) GetSession(ctx context.Context, clusterID uint64) (*Session, error)
 func (h *Host) AddNode(ctx context.Context, clusterID, nodeID uint64, addr string) error
 func (h *Host) RemoveNode(ctx context.Context, clusterID, nodeID uint64) error
@@ -70,8 +68,6 @@ type StateMachine interface {
 
 ## 3. 分层（自下而上）
 
-依赖图（上依赖下，同层互不依赖）：
-
 ```
               L7  加固：模型测试 / 故障注入 / 基准
                         ↑
@@ -86,60 +82,12 @@ type StateMachine interface {
                  L0  原语（编码 / 原子文件）
 ```
 
-构建顺序：**L0 → L1 → L2 → L3 → L4 → L5 → L6 → L7**。
-每一层都有独立的接口契约与完成定义；下层没通过 DoD 不往上走。
+构建顺序：**L0 → L1 → L2 → L3 → L4 → L5 → L6 → L7**，下层没通过 DoD 不往上走。
 
-### L0 原语层 — `internal/codec` `internal/fileutil`（~450 行，细节见 `docs/L0.md`）
-
-两个包，**零业务概念**（不知道 Raft），所有上层共用。
-
-| 包 | 文件 | 内容 | 谁用 |
-|---|---|---|---|
-| internal/codec | encoder.go / decoder.go / frame.go / errors.go | 位置型字节读写器、帧格式、CRC32C | WAL、快照、wire |
-| internal/fileutil | atomic.go / fs.go | 原子写、SyncDir、临时文件、截尾 | WAL、快照、meta |
-
-**codec**
-- `Encoder`：`U64 / U32 / Bytes / String / Bool`（内部走 `binary.AppendUvarint`）
-- `Decoder`：对应读取；**所有长度字段先做上限校验**（默认 max 64 MiB），防恶意长度 OOM
-- 帧：`len(4) | crc32c(4) | payload`；`WriteFrame` / `ReadFrame(maxLen)` / `ScanFrame`
-- 错误可区分：`ErrShort`（截断）/ `ErrCorrupt`（校验和不对）/ `ErrTooLarge`
-
-**fileutil**
-- `AtomicWrite(path, data)`：tmp → fsync → rename → fsync(dir)
-- `AtomicWriteStream(path, fn)`：流式版，大快照不攒内存
-- `SyncDir(dir)`、`MkdirAll(dir)`、`Exists(path)`
-- `TempFile(dir, pattern)`：唯一临时名
-- `TruncateTail(f, size)`：恢复时砍掉坏尾巴
-
-**不在 L0**：索引/缓存（L1）、连接/重试（L2）、日志/指标、ID 生成（L5 里用 crypto/rand 三行搞定）。
-时钟抽象也不要：L4 驱动的 tick 通道构造时注入（生产传 `time.Ticker.C`，测试传自己的 chan）。
-
-- DoD：round-trip fuzz 1 万次通过；随机垃圾输入不 panic；`len=0xFFFFFFFF` 被拒；
-  模拟崩溃（只写 tmp 不 rename）→ 文件不可见；坏尾巴能被识别并截掉。
-
-### L1 存储层 — `internal/storage` `internal/wal` `internal/snapshot` `internal/meta`（~1000 行，细节见 `docs/L1.md`）
-
-- 职责：分段预写日志（append / read range / 冲突截断 / 前缀压缩 / 重启恢复）、
-  快照文件读写（临时文件 + 原子替换）、元数据文件（term / vote / commit）。
-- 接口：
-  ```go
-  type LogStore interface {           // 只认 index/term 数字，不懂 Raft
-      Append(entries []Entry) error       // 只写页缓存
-      Sync() error                        // 单独刷盘（便于批量）
-      Read(from, to uint64) ([]Entry, error)
-      Term(index uint64) (uint64, error)
-      TruncateAfter(last uint64) error    // 冲突覆盖
-      CompactBefore(boundary uint64) error// 快照后砍前缀
-      Reset(index, term uint64) error     // 装完快照后清空日志
-      FirstIndex() uint64
-      Last() (index, term uint64, ok bool)
-      Close() error
-  }
-  type SnapshotStore interface { Save(meta, func(io.Writer) error) error; Open() (meta, io.ReadCloser, bool, error); List(); KeepOnly(index) error }
-  type MetaStore interface { Save(HardState) error; Load() (HardState, bool, error) }
-  ```
-- 内存实现 `internal/storage/memstore`（带故障注入钩子）供上层测试。
-- DoD：随机写 10 万条 → 重启读回一致；断点截断可自愈；`Append+fsync` 延迟基准留档。
+| 层 | 状态 | 细节 |
+|---|---|---|
+| L0 原语 `internal/codec` `internal/fileutil` | ✅ 2026-12-30 | `docs/L0.md` |
+| L1 存储 `internal/storage` `wal` `snapshot` `meta` `memstore` | ✅ 2026-12-30 | `docs/L1.md` |
 
 ### L2 消息与传输层 — `internal/wire` `internal/transport`（~800 行）
 
@@ -153,8 +101,8 @@ type StateMachine interface {
       Stop()
   }
   ```
-- **不依赖 Raft 逻辑**：对 transport 来说，消息只是带类型的字节载荷。
-- 可测性要求：注入「丢包 / 延迟 / 重排」的 wrapper 必须存在。
+- 不依赖 Raft 逻辑：对 transport 来说消息只是带类型的字节载荷。
+- 可测性：注入「丢包 / 延迟 / 重排」的 wrapper 必须存在。
 - DoD：回环互发通过；对端断开自动重连；5% 丢包下不阻塞；`-race` 干净。
 
 ### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
@@ -169,8 +117,7 @@ type StateMachine interface {
   func (s *State) Step(msg Message) []Effect
   ```
   `Effect` 是「意图」：`Send(to,msg)` / `Persist(entries, hardState)` / `TruncateAfter(i)` /
-  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)`。
-  真正的 IO 由 L4 执行。
+  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)`。真正的 IO 由 L4 执行。
 - DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
   不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）。
 
@@ -180,6 +127,7 @@ type StateMachine interface {
   把 `Effect` 落实为真实 IO：**先持久化（fsync）再发消息/apply**；apply 循环调 `StateMachine.Update`；
   快照：触发 → SaveSnapshot 到临时文件 → 原子替换 → 写元数据 → 压缩日志；
   恢复：读 meta + 最新快照 + 重放日志。
+- L1 基准提示：fsync 是瓶颈，**leader 必须攒批再 Sync**（100 条一批比逐条快 ~100 倍）。
 - DoD：单 group 单节点「写 → 持久化 → apply → 重启 → 恢复」全闭环；
   3 节点真 TCP 读写通过；杀 1 个仍可用。
 
@@ -198,14 +146,14 @@ type StateMachine interface {
 ### L7 加固（不新增包）
 
 - 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。
-- DoD：1000 个随机种子全部通过（见 §7）。
+- DoD：1000 个随机种子全部通过（见 §8）。
 
 ## 4. 关键设计决策
 
 | # | 决策 | 取值 | 理由 |
 |---|---|---|---|
 | D1 | 语言 / 版本 | Go 1.24 | 与现有部署环境一致 |
-| D2 | 日志存储 | 自写分段 WAL，不引 pebble | 零依赖；数据量级不需要 LSM |
+| D2 | 日志存储 | 自写分段 WAL，不引 pebble | 零依赖；Raft 日志是纯顺序访问，LSM 用不上 |
 | D3 | 编码 | 手写 varint + tag | 去掉 6k 行生成代码 |
 | D4 | 并发模型 | 每 group 单 goroutine + channel | 简单、无锁；性能后置 |
 | D5 | Raft 核心形态 | 纯函数：`Step/Tick → []Effect` | 可确定性测试，IO 与算法彻底分离 |
@@ -215,7 +163,8 @@ type StateMachine interface {
 | D9 | 快照 | 全量写临时文件再原子改名 | 无分片、无压缩 |
 | D10 | 持久化顺序 | 日志 fsync 先于应答/发消息 | 真正确认语义 |
 | D11 | 传输 | TCP，长度前缀帧，消息打包 | 首版不做 TLS |
-| D12 | 不做 VFS | 可替换边界放 L1 的 store 接口（`LogStore`/`SnapshotStore`/`MetaStore`）；`os` 调用只允许出现在 `internal/fileutil` | 换文件系统不是真需求（Raft 依赖 fsync/原子 rename，NFS/S3 给不了）；VFS 的 15 个方法会扩散到上层。故障注入走 store 层 wrapper，内存盘用 `memstore` 实现 L1 接口 |
+| D12 | 不做 VFS | 可替换边界放 L1 的 store 接口；`os` 调用只允许出现在 `internal/fileutil` | 换文件系统不是真需求；故障注入走 store 层，内存盘用 `memstore` |
+| D13 | 不做时钟抽象 | tick 通道构造时注入（生产传 `time.Ticker.C`） | 测试直接喂 chan，不需要接口 |
 
 ## 5. 磁盘布局
 
@@ -227,11 +176,9 @@ type StateMachine interface {
     state                                      # HardState：term / vote / commit（原子替换）
 ```
 
-快照 meta 内嵌在 `.snap` 文件里（首帧），不再单独有 `.meta` 文件——meta 与数据同一次原子替换。
-
 恢复顺序：读 state → 读最新快照 → 装载状态机 → 重放快照之后的日志 → 恢复 commitIndex。
 
-## 6. 里程碑（与层对齐）
+## 6. 里程碑
 
 | 阶段 | 完成层 | 验收 | 估时 |
 |---|---|---|---|
@@ -244,24 +191,35 @@ type StateMachine interface {
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-合计约 9.5 周（单人）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
+剩余约 8.5 周（单人）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
 
-## 7. 测试策略
+## 7. 已完成记录
 
-1. **每层自带单测**（见各层 DoD），下层不稳不往上建
-2. **集群集成**：3 节点 / 5 节点同步读写
-3. **故障注入**：随机杀 leader、随机重启、随机丢包与延迟
-4. **模型测试**：随机事件序列 + 随机分区，结束后比对所有节点状态机
-5. **不变量**（每条都断言）：
-   - 已提交的日志不丢
-   - 同一 index 上不出现两个不同 term 的条目
-   - 任意时刻最多一个 leader（同 term）
-   - apply 顺序单调、无空洞
-6. **重启一致性**：任意时间点重启，恢复后与快照状态一致
+| 层 | 包 | 非测试行 | 覆盖率 | 验证 |
+|---|---|---:|---:|---|
+| L0 | `internal/codec` | 270 | 95.9% | fuzz 各 5s（~400 万次）通过；帧截断/位翻转/超长长度边界通过 |
+| L0 | `internal/fileutil` | 159 | 79.5% | 原子写、崩溃点（tmp 存在但未 rename）测试通过 |
+| L1 | `internal/storage` | 99 | — | 类型 + 三个接口 |
+| L1 | `internal/wal` | 837 | 81.2% | 模型测试 20 种子 × 300 步；尾帧截断/坏 crc/中间段坏/段头坏各有用例 |
+| L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
+| L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
+| L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
 
-一根红线：M3（L3）阶段就写「内存集群 + 不变量检查」，后面每加一层都跑它，不许退化。
+- 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
+- 基准（M4 Pro / APFS）：`Append` 1 条 + fsync ≈ 4.9 ms；100 条 + fsync ≈ 4.2 ms（每条 42 µs）。
+- 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
 
-## 8. 风险
+## 8. 测试策略
+
+每层自带单测（见各层 DoD），下层不稳不往上建。往上再加：3/5 节点集成、故障注入（杀 leader /
+重启 / 丢包 / 延迟）、模型测试（随机事件 + 随机分区，结束后比对所有节点状态机）。
+
+**四条不变量**（每条都断言）：已提交日志不丢；同一 index 不出现两个 term；同 term 最多一个
+leader；apply 顺序单调无空洞。重启一致性：任意时间点重启，恢复后与快照状态一致。
+
+红线：L3 阶段就写「内存集群 + 不变量检查」，后面每加一层都跑它，不许退化。
+
+## 9. 风险
 
 | 风险 | 影响 | 应对 |
 |---|---|---|
@@ -269,10 +227,10 @@ type StateMachine interface {
 | 快照与日志边界不一致 | 重启后状态错 | 快照点单点写入 + 原子改名 + 单测覆盖 |
 | 成员变更与选举并发 | 双 leader | 单步变更 + 变更期间禁选（论文 §4.2 思路） |
 | 分层后上层返工改下层接口 | 返工 | 每层接口先在 PLAN 里定死；改动走决策表 |
-| 性能太差 | 不可用 | 首版不优化；P7 后按需做批量/流水线 |
+| 自写 WAL 格式没人验证过 | 数据损坏 | L1 模型测试 + 崩溃截断用例；接口可换实现（D12） |
 | scope 蔓延 | 写不完 | 非目标表当合同，新增需明确同意 |
 
-## 9. 与 dragonboat 的对应（只作参考）
+## 10. 与 dragonboat 的对应（只作参考）
 
 | skiff 层 | dragonboat 对应 | 差别 |
 |---|---|---|
@@ -284,20 +242,18 @@ type StateMachine interface {
 | L5 会话/读 | client, internal/rsm/session* | 保留语义，实现简化 |
 | L6 宿主 | nodehost.go | 找回来只留必要方法 |
 
-## 10. 待确认
+## 11. 待确认
 
-- [ ] 语言确认：Go 1.24（假设）
 - [ ] 数据规模：单 group 日志量级、快照大小（决定 WAL 分段大小与快照方式）
 - [ ] 是否需要 TLS / 多数据中心
 - [ ] P3 之前是否引入「状态机 + 校验」的可视化/调试工具
 
-## 11. 变更记录
+## 12. 变更记录
 
-- 2026-12-30 初稿：目标、非目标、API 草案、决策、里程碑（v0）
-- 2026-12-30 v1：改为自下而上分层（L0–L7），每层给接口契约与 DoD，里程碑对齐层次
-- 2026-12-30 v2：展开 L0 明细（三个包的清单、接口、DoD）
-- 2026-12-30 v3：L0 细节落盘到 docs/L0.md；砍掉 clock 包（tick 通道注入）
-- 2026-12-30 v4：L0 已实现（internal/codec + internal/fileutil），P0 完成
-- 2026-12-30 v5：新增 D12（不做 VFS，可替换边界放 L1 接口）
-- 2026-12-30 v6：L1 细节落盘 docs/L1.md；Append/Sync 拆分；磁盘布局改为每节点一目录，快照 meta 内嵌
+- 2026-12-30 v0–v2：初稿、改为自下而上分层 L0–L7、展开 L0 明细
+- 2026-12-30 v3：L0 细节落盘 `docs/L0.md`；砍掉 clock 包（tick 通道注入）
+- 2026-12-30 v4：L0 已实现（codec + fileutil），P0 完成
+- 2026-12-30 v5：新增 D12（不做 VFS）
+- 2026-12-30 v6：L1 细节落盘 `docs/L1.md`；Append/Sync 拆分；磁盘布局每节点一目录
 - 2026-12-30 v7：L1 已实现（storage/wal/snapshot/meta/memstore），P1 完成
+- 2026-12-30 v8：**瘦身**：L0/L1 详情移出 §3 只留一行、§8 测试策略压成一段；新增 §7 已完成记录；补 D13（不做时钟抽象）；风险表加「自写 WAL」
