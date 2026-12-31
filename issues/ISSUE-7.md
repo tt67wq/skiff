@@ -1,0 +1,19 @@
+# ISSUE-7 — snapshot Save(index=0) 前置条件不一致
+
+- **状态**: open
+- **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
+- **发现时间**: 2026-12-31T10:30:00Z
+- **来源**: 评审
+- **关联 worker / 任务**: skiff-fx2 / T-2
+- **严重程度**: low
+- **blocker_kind**: real_defect
+- **判据来源**: conductor 自行判断（已本地复现）
+
+## 现象
+
+真实现 `snapshot.Save(Index=0)` 报 `snapshot: invalid index 0`；memstore 静默接受且 `Open` ok=true。
+`docs/L2.md` 已规定 `Snapshot.Meta.Index > 0`，但 L1 接口注释没写。
+
+## 处置
+
+- [ ] 把 `index > 0` 写进 `SnapshotStore.Save` 注释，memstore 同样校验
