@@ -112,3 +112,19 @@ func BenchmarkAppendNoSyncBatch100(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+// BenchmarkChunkSize20000 measures chunkSize on a 20000-entry batch with an
+// empty default-size segment (ISSUE-39: O(n^2) budget recomputation).
+func BenchmarkChunkSize20000(b *testing.B) {
+	l := &Log{segmentSize: DefaultSegmentSize}
+	entries := make([]storage.Entry, 20000)
+	for i := range entries {
+		entries[i] = storage.Entry{Index: uint64(i + 1), Term: 1, Data: []byte("bench-payload-0000000000")}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if n := l.chunkSize(entries); n != len(entries) {
+			b.Fatalf("chunkSize = %d, want %d", n, len(entries))
+		}
+	}
+}
