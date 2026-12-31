@@ -90,6 +90,7 @@ type StateMachine interface {
 |---|---|---|
 | L0 原语 `internal/codec` `internal/fileutil` | ✅ 2026-12-30 | `docs/L0.md` |
 | L1 存储 `internal/storage` `wal` `snapshot` `meta` `memstore` | ✅ 2026-12-30 | `docs/L1.md` |
+| L2 传输 `internal/wire` `internal/transport` | ✅ 2026-12-31 | `docs/L2.md` |
 
 ### L2 消息与传输层 — `internal/wire` `internal/transport`（~1000 行，细节见 `docs/L2.md`）
 
@@ -255,3 +256,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-30 v9：PreVote 纳入第一期（D14）：L2 加两种消息，L3 加预投票
 - 2026-12-30 v10：L2 细节落盘 `docs/L2.md`（12 种消息、PreVote 两种、MemTransport/FaultTransport）
 - 2026-12-31 v11：评审报告不入库（`reviews/` 从 main 清理，只留 worker 分支）；`issues/ISSUE-1..38` 承接 L0/L1 评审发现
+- 2026-12-31 v12：L2 完成（wire + transport TCP + mem + fault；T-18..T-24）；L3 设计草案（`hold/l3-draft`，482 行）待 C1..C5/CR-1..5 拍板后落盘
