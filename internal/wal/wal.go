@@ -189,8 +189,8 @@ func openSegment(dir string, num uint64, last bool) (*segment, error) {
 	if !valid {
 		if goodMagic && n == segmentHeaderSize {
 			f.Close()
-			return nil, fmt.Errorf("wal: %s: unsupported format version %d",
-				path, binary.BigEndian.Uint32(hdr[8:12]))
+			return nil, fmt.Errorf("wal: %s: unsupported format version %d: %w",
+				path, binary.BigEndian.Uint32(hdr[8:12]), storage.ErrVersion)
 		}
 		// A short file means the process died while the segment was being
 		// created. A full-size file with a bad header is corruption, never

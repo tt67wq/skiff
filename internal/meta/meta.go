@@ -37,6 +37,7 @@ func New(dir string) (*Store, error) {
 // Save implements storage.MetaStore. It is atomic and fsynced.
 func (s *Store) Save(hs storage.HardState) error {
 	var e codec.Encoder
+	e.U64(FormatVersion)
 	e.U64(hs.Term)
 	e.U64(hs.Vote)
 	e.U64(hs.Commit)
@@ -64,6 +65,13 @@ func (s *Store) Load() (storage.HardState, bool, error) {
 		return storage.HardState{}, false, storage.ErrCorrupt
 	}
 	d := codec.NewDecoder(buf[codec.FrameHeaderSize:n])
+	version, err := d.U64()
+	if err != nil {
+		return storage.HardState{}, false, err
+	}
+	if version != FormatVersion {
+		return storage.HardState{}, false, storage.ErrVersion
+	}
 	term, err := d.U64()
 	if err != nil {
 		return storage.HardState{}, false, err
