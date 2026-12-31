@@ -198,18 +198,26 @@ var testHookDrainReturn func()
 // draining==false and start its own drain, or its batch would be orphaned
 // (Send returned nil = delivered). The defer only covers the panic path.
 func (n *Network) drain() {
+	// cleared records that the normal exit already cleared draining under
+	// the empty-check lock. The defer must NOT clear it again: between the
+	// empty-unlock and this return, a concurrent Send may have taken
+	// ownership (draining=true); clobbering it would let a third Send start
+	// a second, concurrent drain — same-node onMsg concurrency (T-24).
+	cleared := false
 	defer func() {
-		// Panic path only: onMsg panicked and propagates; clear the flag so
-		// the network stays usable. Normal exits clear it under the same
-		// lock as the empty-check below.
-		n.mu.Lock()
-		n.draining = false
-		n.mu.Unlock()
+		if !cleared {
+			// Panic path only: onMsg panicked and propagates; clear the
+			// flag so the network stays usable.
+			n.mu.Lock()
+			n.draining = false
+			n.mu.Unlock()
+		}
 	}()
 	for {
 		n.mu.Lock()
 		if len(n.queue) == 0 {
 			n.draining = false
+			cleared = true
 			n.mu.Unlock()
 			if testHookDrainReturn != nil {
 				testHookDrainReturn()
