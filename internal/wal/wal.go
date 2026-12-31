@@ -87,6 +87,12 @@ type Log struct {
 	posTerm      uint64
 	hasPosMarker bool
 
+	// closed is set by Close. Every operation afterwards fails (or reports
+	// the zero position): without this, Append on a closed Log passes the
+	// index check and newSegment recreates 000001.seg with O_TRUNC, silently
+	// destroying synced data (ISSUE-19).
+	closed bool
+
 	// broken is set when an operation fails after its on-disk state changed
 	// in a way the in-memory index cannot track (e.g. the segment rename in
 	// prependPosition succeeded but rebinding the file handle failed, or a
@@ -98,6 +104,9 @@ type Log struct {
 }
 
 var _ storage.LogStore = (*Log)(nil)
+
+// errClosed is returned by every operation on a closed Log (ISSUE-19).
+var errClosed = errors.New("wal: log is closed")
 
 // Open opens or creates the log in dir.
 func Open(dir string, opts Options) (*Log, error) {
@@ -142,7 +151,10 @@ func Open(dir string, opts Options) (*Log, error) {
 		}
 		l.segments = append(l.segments, seg)
 	}
-	l.rebuild()
+	if err := l.rebuild(); err != nil {
+		l.closeFiles()
+		return nil, err
+	}
 	return l, nil
 }
 
@@ -285,7 +297,14 @@ func openSegment(dir string, num uint64, last bool) (*segment, error) {
 	return seg, nil
 }
 
-func (l *Log) rebuild() {
+// rebuild builds the in-memory position from the scanned segments. It also
+// validates that the live record sequence is contiguous (ISSUE-24): every
+// entries record must start at prev.lastIndex+1, across record AND segment
+// boundaries. Position markers are exempt: a marker resets the expected next
+// index to posIndex+1 (everything <= posIndex is compacted by definition).
+// The check runs AFTER openSegment's overlap resolution, so the legal
+// append-then-cut layout (new record supersedes old) is not misreported.
+func (l *Log) rebuild() error {
 	l.firstIndex = 1
 	l.lastIndex = 0
 	l.lastTerm = 0
@@ -324,12 +343,16 @@ func (l *Log) rebuild() {
 			if !entriesSeen {
 				l.firstIndex = r.firstIndex
 				entriesSeen = true
+			} else if r.firstIndex != l.lastIndex+1 {
+				return fmt.Errorf("wal: %s: non-contiguous record at index %d, previous last %d",
+					seg.path, r.firstIndex, l.lastIndex)
 			}
 			l.lastIndex = r.lastIndex
 			l.lastTerm = r.term
 			l.hasPosition = true
 		}
 	}
+	return nil
 }
 
 func (l *Log) closeFiles() {
@@ -349,6 +372,9 @@ func (l *Log) nextIndex() uint64 {
 
 // Append implements storage.LogStore.
 func (l *Log) Append(entries []storage.Entry) error {
+	if l.closed {
+		return errClosed
+	}
 	if l.broken != nil {
 		return l.broken
 	}
@@ -390,14 +416,19 @@ func (l *Log) chunkSize(entries []storage.Entry) int {
 	if budget <= 0 {
 		budget = 1 << 20
 	}
-	used := int64(2) // record type + entry count
-	for i, ent := range entries {
-		need := int64(uvarintLen(ent.Index) + uvarintLen(ent.Term) +
-			uvarintLen(uint64(ent.Type)) + uvarintLen(uint64(len(ent.Data))) + len(ent.Data))
-		if i > 0 && used+need > budget {
+	for i := range entries {
+		// Header cost for a record of i+1 entries: record type (1 byte)
+		// plus the ACTUAL uvarint length of the count (ISSUE-22: assuming
+		// 1 byte let segments overshoot the target once count >= 128).
+		used := int64(1 + uvarintLen(uint64(i+1)))
+		for j := 0; j <= i; j++ {
+			e := entries[j]
+			used += int64(uvarintLen(e.Index) + uvarintLen(e.Term) +
+				uvarintLen(uint64(e.Type)) + uvarintLen(uint64(len(e.Data))) + len(e.Data))
+		}
+		if i > 0 && used > budget {
 			return i
 		}
-		used += need
 	}
 	return len(entries)
 }
@@ -500,6 +531,9 @@ func (l *Log) newSegment() error {
 
 // Sync implements storage.LogStore.
 func (l *Log) Sync() error {
+	if l.closed {
+		return errClosed
+	}
 	if l.broken != nil {
 		return l.broken
 	}
@@ -532,6 +566,9 @@ func (l *Log) findRecord(index uint64) (si int, ri int, ok bool) {
 
 // Read implements storage.LogStore.
 func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
+	if l.closed {
+		return nil, errClosed
+	}
 	if l.broken != nil {
 		return nil, l.broken
 	}
@@ -632,6 +669,9 @@ func (s *segment) readEntries(start, end int64) ([]storage.Entry, error) {
 
 // Term implements storage.LogStore.
 func (l *Log) Term(index uint64) (uint64, error) {
+	if l.closed {
+		return 0, errClosed
+	}
 	if l.broken != nil {
 		return 0, l.broken
 	}
@@ -659,6 +699,9 @@ func (l *Log) Term(index uint64) (uint64, error) {
 
 // TruncateAfter implements storage.LogStore.
 func (l *Log) TruncateAfter(last uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	if l.broken != nil {
 		return l.broken
 	}
@@ -771,6 +814,9 @@ func (l *Log) TruncateAfter(last uint64) error {
 
 // CompactBefore implements storage.LogStore.
 func (l *Log) CompactBefore(boundary uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	if l.broken != nil {
 		return l.broken
 	}
@@ -890,12 +936,18 @@ func (l *Log) prependPosition(seg *segment, index, term uint64) error {
 		l.broken = fmt.Errorf("wal: marker migration rebind failed, reopen required: %w", err)
 		return l.broken
 	}
-	l.rebuild()
+	if err := l.rebuild(); err != nil {
+		l.broken = fmt.Errorf("wal: rebuild after marker migration failed, reopen required: %w", err)
+		return l.broken
+	}
 	return nil
 }
 
 // Reset implements storage.LogStore.
 func (l *Log) Reset(index, term uint64) error {
+	if l.closed {
+		return errClosed
+	}
 	if l.broken != nil {
 		return l.broken
 	}
@@ -966,7 +1018,7 @@ func (l *Log) resetTo(index, term uint64) error {
 // broken: the in-memory position no longer matches the disk and must not be
 // trusted (ISSUE-29). Reopen to obtain a valid value.
 func (l *Log) FirstIndex() uint64 {
-	if l.broken != nil {
+	if l.closed || l.broken != nil {
 		return 0
 	}
 	return l.firstIndex
@@ -976,7 +1028,7 @@ func (l *Log) FirstIndex() uint64 {
 // broken: the in-memory position no longer matches the disk and must not be
 // trusted (ISSUE-29). Reopen to obtain a valid value.
 func (l *Log) Last() (uint64, uint64, bool) {
-	if l.broken != nil {
+	if l.closed || l.broken != nil {
 		return 0, 0, false
 	}
 	return l.lastIndex, l.lastTerm, l.hasPosition
@@ -984,6 +1036,10 @@ func (l *Log) Last() (uint64, uint64, bool) {
 
 // Close implements storage.LogStore.
 func (l *Log) Close() error {
+	if l.closed {
+		return nil // idempotent (ISSUE-19)
+	}
+	l.closed = true
 	var err error
 	for _, seg := range l.segments {
 		if seg.f == nil {

@@ -176,3 +176,25 @@ func TestRebuildRejectsNonContiguousIndexes(t *testing.T) {
 	})
 
 }
+
+// TestChunkBudgetCountsUvarint pins ISSUE-22: with count >= 128 the record
+// header's count uvarint takes 2+ bytes; the chunk budget must account for it
+// so a segment never overshoots SegmentSize (except the single-oversized-entry
+// exemption).
+func TestChunkBudgetCountsUvarint(t *testing.T) {
+	dir := t.TempDir()
+	l := open(t, dir, 1000)
+	mustAppend(t, l, mkEntries(1, 400, 1))
+	if err := l.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	for _, seg := range l.segments {
+		fi, err := os.Stat(seg.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() > 1000 {
+			t.Fatalf("segment %s size %d exceeds SegmentSize 1000", seg.path, fi.Size())
+		}
+	}
+}

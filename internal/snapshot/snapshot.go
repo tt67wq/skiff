@@ -83,8 +83,10 @@ func (s *Store) Open() (storage.SnapshotMeta, io.ReadCloser, bool, error) {
 	return meta, f, true, nil
 }
 
-// List implements storage.SnapshotStore. Files that are unreadable or have a
-// corrupt meta frame are skipped.
+// List implements storage.SnapshotStore. Files that are unreadable, have a
+// corrupt meta frame, or whose file-name index disagrees with the embedded
+// meta.Index are skipped (ISSUE-23: a mismatch would steer Open to a
+// nonexistent path and make KeepOnly delete the wrong file).
 func (s *Store) List() ([]storage.SnapshotMeta, error) {
 	des, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -104,6 +106,9 @@ func (s *Store) List() ([]storage.SnapshotMeta, error) {
 		f.Close()
 		if merr != nil {
 			continue
+		}
+		if n, perr := strconv.ParseUint(strings.TrimSuffix(name, ".snap"), 10, 64); perr != nil || n != meta.Index {
+			continue // name/meta mismatch: treat as a bad file (ISSUE-23)
 		}
 		metas = append(metas, meta)
 	}
