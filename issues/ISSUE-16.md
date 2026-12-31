@@ -1,6 +1,6 @@
 # ISSUE-16 — 基准方法学瑕疵：Batch100 混入 fmt.Sprintf 开销、缺 no-sync 对照
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-3（`reviews/T-3-tests.md` @ `734e8ad`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:40:00Z
 - **来源**: 评审
@@ -17,4 +17,7 @@
 
 ## 处置
 
-- [ ] 预生成 payload；加 `BenchmarkAppendNoSync`；文档基准表注明测量条件
+- [x] 预生成 payload；加 `BenchmarkAppendNoSync`；文档基准表注明测量条件
+
+
+_closed by T-6（评审 T-6R pass @ skiff-fx1 `bf89a2c`、测试签核 T-6T pass @ skiff-fx2 `edafd26`，交付 `19a7316` 合入 main `3288955`）_

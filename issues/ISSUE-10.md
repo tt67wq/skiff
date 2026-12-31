@@ -1,6 +1,6 @@
 # ISSUE-10 — TestModel 不比对 Data 和 Type，变异测试证实整包漏检
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-3（`reviews/T-3-tests.md` @ `734e8ad`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:40:00Z
 - **来源**: 评审
@@ -25,5 +25,8 @@ T-3 变异测试：
 
 ## 处置
 
-- [ ] 模型比对加 `bytes.Equal(got[i].Data, want[i].Data)` 与 `Type` 相等
-- [ ] `mkEntries` 随机化 Type（三种）与 Data 长度（含 0 长度、二进制）
+- [x] 模型比对加 `bytes.Equal(got[i].Data, want[i].Data)` 与 `Type` 相等
+- [x] `mkEntries` 随机化 Type（三种）与 Data 长度（含 0 长度、二进制）
+
+
+_closed by T-6（评审 T-6R pass @ skiff-fx1 `bf89a2c`、测试签核 T-6T pass @ skiff-fx2 `edafd26`，交付 `19a7316` 合入 main `3288955`）_

@@ -1,6 +1,6 @@
 # ISSUE-12 — 崩溃恢复测试只覆盖尾部撕裂，头/尾损坏矩阵有空格
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-3（`reviews/T-3-tests.md` @ `734e8ad`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:40:00Z
 - **来源**: 评审
@@ -20,4 +20,7 @@
 
 ## 处置
 
-- [ ] 补用例：crc 完好但 payload 坏的尾帧（断言 Open 报错）；坏 version；header-only 尾段；非最后段短头
+- [x] 补用例：crc 完好但 payload 坏的尾帧（断言 Open 报错）；坏 version；header-only 尾段；非最后段短头
+
+
+_closed by T-6（评审 T-6R pass @ skiff-fx1 `bf89a2c`、测试签核 T-6T pass @ skiff-fx2 `edafd26`，交付 `19a7316` 合入 main `3288955`）_

@@ -1,6 +1,6 @@
 # ISSUE-14 — 模型错误比对只查有无不查种类；meta.Load 断言宽松 + 尾垃圾分支未测
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-3（`reviews/T-3-tests.md` @ `734e8ad`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:40:00Z
 - **来源**: 评审
@@ -16,5 +16,8 @@
 
 ## 处置
 
-- [ ] 模型错误比对改 `!errors.Is(err, werr)`
-- [ ] meta 测试补尾垃圾用例与 `errors.Is` 断言
+- [x] 模型错误比对改 `!errors.Is(err, werr)`
+- [x] meta 测试补尾垃圾用例与 `errors.Is` 断言
+
+
+_closed by T-6（评审 T-6R pass @ skiff-fx1 `bf89a2c`、测试签核 T-6T pass @ skiff-fx2 `edafd26`，交付 `19a7316` 合入 main `3288955`）_

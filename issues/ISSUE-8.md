@@ -27,3 +27,9 @@
 - T-3 独立指出同一点（P2-6，P3-5 记 `os` 直调），建议以实现为准改文档。
 - T-1 P2-5 独立复现 `List` 跳过坏文件；T-1 P3-5 指出恢复截断未走 `fileutil.Truncate`。
 - T-4R（F5）再次指出 `docs/L1.md:203` 仍写 `fileutil.Truncate` 而实现用 `f.Truncate`（见 ISSUE-26）。
+
+
+## 进度（2026-12-31）
+
+- docs/L1.md 文档部分：T-6 交付 `19a7316` 已合入 main `3288955`。
+- `internal/storage/types.go` 注释部分：T-7 交付 `6fb236a`（`reviews/T-7-review.md` @ `skiff-fx1` `d026650` pass），待 T-7T 签核后合入再关。

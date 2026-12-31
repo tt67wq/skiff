@@ -1,6 +1,6 @@
 # ISSUE-11 — TestModel 操作分布漏关键边界，DoD 写 1000 轮实为 20×300
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-3（`reviews/T-3-tests.md` @ `734e8ad`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:40:00Z
 - **来源**: 评审
@@ -23,6 +23,9 @@
 
 ## 处置
 
-- [ ] 操作集加入 Reset、越界 TruncateAfter/CompactBefore（期望错误进模型）、Term 比对
-- [ ] Read 取样允许 from > to
-- [ ] DoD 与实现对齐（改 DoD 或补量）
+- [x] 操作集加入 Reset、越界 TruncateAfter/CompactBefore（期望错误进模型）、Term 比对
+- [x] Read 取样允许 from > to
+- [x] DoD 与实现对齐（改 DoD 或补量）
+
+
+_closed by T-6（评审 T-6R pass @ skiff-fx1 `bf89a2c`、测试签核 T-6T pass @ skiff-fx2 `edafd26`，交付 `19a7316` 合入 main `3288955`）_
