@@ -105,6 +105,14 @@ func Open(dir string, opts Options) (*Log, error) {
 	var nums []uint64
 	for _, de := range des {
 		name := de.Name()
+		if !de.IsDir() && strings.HasSuffix(name, ".seg.tmp") {
+			// Leftover of a crashed CompactBefore marker migration; the
+			// rename either happened or the original segment is intact.
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if de.IsDir() || !strings.HasSuffix(name, ".seg") {
 			continue
 		}
@@ -223,11 +231,35 @@ func openSegment(dir string, num uint64, last bool) (*segment, error) {
 		}
 		ref, _, derr := decodeRecord(payload)
 		if derr != nil {
-			f.Close()
-			return nil, fmt.Errorf("wal: %s: bad record at offset %d: %w", path, start, derr)
+			if !last {
+				f.Close()
+				return nil, fmt.Errorf("wal: %s: bad record at offset %d: %w", path, start, derr)
+			}
+			// A crc-valid frame with an undecodable payload can only be a
+			// torn write whose zero fill happens to match the stored crc
+			// (e.g. an all-zero frame header claims an empty payload). Treat
+			// it like any other torn tail record and cut it off.
+			if terr := f.Truncate(start); terr != nil {
+				f.Close()
+				return nil, terr
+			}
+			if serr := f.Sync(); serr != nil {
+				f.Close()
+				return nil, serr
+			}
+			seg.size = start
+			break
 		}
 		ref.offset = start
 		ref.length = int32(cr.n - start)
+		// An append-then-cut TruncateAfter leaves the replaced record and
+		// any later records physically in the file, followed by the
+		// shortened record starting at the replaced record's firstIndex.
+		// Resolve the overlap: the newer record supersedes every earlier
+		// record whose range reaches into its firstIndex.
+		for len(seg.records) > 0 && seg.records[len(seg.records)-1].lastIndex >= ref.firstIndex {
+			seg.records = seg.records[:len(seg.records)-1]
+		}
 		seg.records = append(seg.records, ref)
 	}
 	if len(seg.records) > 0 {
@@ -259,7 +291,9 @@ func (l *Log) rebuild() {
 				l.firstIndex = r.lastIndex + 1
 				l.posIndex = r.lastIndex
 				l.posTerm = r.term
-				l.hasPosMarker = true
+				// A (0,0) marker written by TruncateAfter(0) carries no
+				// snapshot point; keep the fresh-empty Term semantics.
+				l.hasPosMarker = r.lastIndex > 0
 				entriesSeen = false
 				continue
 			}
@@ -444,6 +478,10 @@ func (l *Log) Sync() error {
 }
 
 func (l *Log) findRecord(index uint64) (si int, ri int, ok bool) {
+	// Records are ordered by index range, but after an append-then-cut
+	// TruncateAfter the lastIndexes are no longer monotonic (the shortened
+	// record sits after records with higher lastIndexes). Search on the
+	// range-start predicate, which stays monotonic, then check containment.
 	i := sort.Search(len(l.segments), func(i int) bool {
 		return l.segments[i].lastIndex >= index
 	})
@@ -452,9 +490,9 @@ func (l *Log) findRecord(index uint64) (si int, ri int, ok bool) {
 	}
 	seg := l.segments[i]
 	j := sort.Search(len(seg.records), func(j int) bool {
-		return seg.records[j].lastIndex >= index
-	})
-	if j == len(seg.records) {
+		return seg.records[j].firstIndex > index
+	}) - 1
+	if j < 0 || index > seg.records[j].lastIndex {
 		return 0, 0, false
 	}
 	return i, j, true
@@ -482,23 +520,51 @@ func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
 	var out []storage.Entry
 	for s := si; s <= ei; s++ {
 		seg := l.segments[s]
-		startOff := seg.records[0].offset
+		jStart, jEnd := 0, len(seg.records)-1
 		if s == si {
-			startOff = seg.records[ri].offset
+			jStart = ri
 		}
-		endOff := seg.records[len(seg.records)-1].offset +
-			int64(seg.records[len(seg.records)-1].length)
 		if s == ei {
-			endOff = seg.records[ej].offset + int64(seg.records[ej].length)
+			jEnd = ej
 		}
-		entries, err := seg.readEntries(startOff, endOff)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if e.Index >= from && e.Index <= to {
-				out = append(out, e)
+		// Read only live record extents. A mid-record TruncateAfter appends
+		// the shortened record past the old one and then cuts the tail, so
+		// dead bytes of the replaced record can sit between two live
+		// records; a contiguous range read would decode them twice.
+		runStart, runEnd := int64(-1), int64(-1)
+		flush := func() error {
+			if runStart < 0 {
+				return nil
 			}
+			entries, err := seg.readEntries(runStart, runEnd)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.Index >= from && e.Index <= to {
+					out = append(out, e)
+				}
+			}
+			runStart, runEnd = -1, -1
+			return nil
+		}
+		for j := jStart; j <= jEnd; j++ {
+			ref := seg.records[j]
+			if ref.kind == kindPosition {
+				continue
+			}
+			if runStart >= 0 && ref.offset == runEnd {
+				runEnd = ref.offset + int64(ref.length)
+				continue
+			}
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			runStart = ref.offset
+			runEnd = ref.offset + int64(ref.length)
+		}
+		if err := flush(); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -574,6 +640,12 @@ func (l *Log) TruncateAfter(last uint64) error {
 		}
 		newTerm = t
 	}
+	if l.hasPosMarker && last == l.posIndex {
+		// Falling back to the snapshot point drops every entry. The marker
+		// segment may already be compacted away, so do not look for a record
+		// containing posIndex (ISSUE-2); rebuild a marker-only log instead.
+		return l.resetTo(last, newTerm)
+	}
 	si, ri, ok := l.findRecord(last)
 	if !ok {
 		return storage.ErrNotFound
@@ -587,6 +659,21 @@ func (l *Log) TruncateAfter(last uint64) error {
 	}
 	l.segments = l.segments[:si+1]
 	seg := l.segments[si]
+	// Drop every record after the found one, plus any earlier record whose
+	// range extends past last (possible when a previous append-then-cut
+	// rewrite left a stale wide record in front of shorter ones).
+	kept := seg.records[:0]
+	for j, r := range seg.records {
+		if j > ri {
+			break
+		}
+		if r.lastIndex > last && j != ri {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	seg.records = kept
+	ri = len(seg.records) - 1
 	ref := seg.records[ri]
 	var newSize int64
 	if last == ref.lastIndex {
@@ -603,16 +690,28 @@ func (l *Log) TruncateAfter(last uint64) error {
 		keep := entries[:last-ref.firstIndex+1]
 		payload := encodeEntries(keep)
 		frame := frameBytes(payload)
-		if _, err := seg.f.WriteAt(frame, ref.offset); err != nil {
+		// Never overwrite the synced record in place: a torn overwrite plus
+		// the tail-truncation recovery could destroy the whole record,
+		// including the synced keep-prefix (ISSUE-17). Append the shortened
+		// record at the end of the segment and fsync it first; only then
+		// truncate away the old record and everything after the new one.
+		// A crash before the truncate leaves the old record followed by a
+		// valid shorter record, which recovery resolves to the shorter one.
+		appOff := seg.size
+		if _, err := seg.f.WriteAt(frame, appOff); err != nil {
 			return err
 		}
-		newSize = ref.offset + int64(len(frame))
+		if err := seg.f.Sync(); err != nil {
+			return err
+		}
+		newSize = appOff + int64(len(frame))
 		if err := seg.f.Truncate(newSize); err != nil {
 			return err
 		}
 		seg.records[ri].lastIndex = last
 		seg.records[ri].term = keep[len(keep)-1].Term
 		seg.records[ri].length = int32(len(frame))
+		seg.records[ri].offset = appOff
 		seg.records = seg.records[:ri+1]
 	}
 	if err := seg.f.Sync(); err != nil {
@@ -649,17 +748,111 @@ func (l *Log) CompactBefore(boundary uint64) error {
 		}
 	}
 	if keep > 0 {
+		markerLost := l.hasPosMarker && l.segments[keep-1].lastIndex >= l.posIndex
 		l.segments = l.segments[keep:]
 		if err := fileutil.SyncDir(l.dir); err != nil {
 			return err
+		}
+		if markerLost {
+			// The deleted segments carried the position marker. Re-write it
+			// at the head of the new first segment so Term(posIndex) and the
+			// snapshot-point semantics survive a restart (ISSUE-18).
+			if err := l.prependPosition(l.posIndex, l.posTerm); err != nil {
+				return err
+			}
 		}
 	}
 	l.firstIndex = boundary
 	return nil
 }
 
+// prependPosition inserts a position record in front of the existing records
+// of the first segment. The old content is copied into a fresh segment file
+// that is atomically renamed over it, so a crash leaves either the old file
+// or the new one; the synced entries are never overwritten in place.
+func (l *Log) prependPosition(index, term uint64) error {
+	if len(l.segments) == 0 {
+		// Everything was compacted away: a marker-only segment is enough.
+		return l.resetTo(index, term)
+	}
+	seg := l.segments[0]
+	payload := encodePosition(index, term)
+	frame := frameBytes(payload)
+	frameLen := int64(len(frame))
+	tmpPath := seg.path + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	fail := func(e error) error {
+		f.Close()
+		os.Remove(tmpPath)
+		return e
+	}
+	if _, err := f.Write(headerBytes()); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(frame); err != nil {
+		return fail(err)
+	}
+	old := make([]byte, seg.size-segmentHeaderSize)
+	if _, err := seg.f.ReadAt(old, segmentHeaderSize); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(old); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, seg.path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := fileutil.SyncDir(l.dir); err != nil {
+		return err
+	}
+	// Rebind the segment to the renamed file and shift the in-memory index.
+	if err := seg.f.Close(); err != nil {
+		return err
+	}
+	nf, err := os.OpenFile(seg.path, os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	seg.f = nf
+	for i := range seg.records {
+		seg.records[i].offset += frameLen
+	}
+	ref := recordRef{
+		kind:       kindPosition,
+		firstIndex: index,
+		lastIndex:  index,
+		term:       term,
+		offset:     segmentHeaderSize,
+		length:     int32(frameLen),
+	}
+	seg.records = append([]recordRef{ref}, seg.records...)
+	seg.firstIndex = index
+	seg.size += frameLen
+	if _, err := seg.f.Seek(seg.size, io.SeekStart); err != nil {
+		return err
+	}
+	l.rebuild()
+	return nil
+}
+
 // Reset implements storage.LogStore.
 func (l *Log) Reset(index, term uint64) error {
+	return l.resetTo(index, term)
+}
+
+// resetTo drops every segment and writes a fresh position marker.
+func (l *Log) resetTo(index, term uint64) error {
 	for _, seg := range l.segments {
 		_ = seg.f.Close()
 		if err := os.Remove(seg.path); err != nil {
@@ -698,7 +891,7 @@ func (l *Log) Reset(index, term uint64) error {
 	l.hasPosition = true
 	l.posIndex = index
 	l.posTerm = term
-	l.hasPosMarker = true
+	l.hasPosMarker = index > 0
 	return seg.f.Sync()
 }
 
