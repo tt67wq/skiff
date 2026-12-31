@@ -1,6 +1,6 @@
 # ISSUE-23 — snapshot 文件名 index 与内嵌 meta.Index 不一致时无校验
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-1（`reviews/T-1-correctness.md` @ `5965996`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:55:00Z
 - **来源**: 评审
@@ -17,4 +17,7 @@
 
 ## 处置
 
-- [ ] List 校验文件名 == meta.Index，不一致按坏文件处理
+- [x] List 校验文件名 == meta.Index，不一致按坏文件处理
+
+
+_closed by T-7（评审 T-7R pass @ skiff-fx1 `d026650`、测试签核 T-7T pass @ skiff-fx2 `0c5067e`，交付 `6fb236a` 合入 main `08effa9`）；T-7R 两个 P2 已转 ISSUE-39/40，P3 见 `reviews/T-7-review.md`_

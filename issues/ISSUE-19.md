@@ -1,6 +1,6 @@
 # ISSUE-19 — Close 之后调用 Append 不报错，O_TRUNC 静默摧毁已有段
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-1（`reviews/T-1-correctness.md` @ `5965996`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:55:00Z
 - **来源**: 评审
@@ -20,5 +20,8 @@ T-1 探针 `TestProbeUseAfterClose` / `TestProbeUseAfterCloseMultiSeg` / `TestPr
 
 ## 处置
 
-- [ ] 加 closed 标志，Close 后所有方法返回错误
-- [ ] 单测：Close 后 Append/Sync/Read 报错
+- [x] 加 closed 标志，Close 后所有方法返回错误
+- [x] 单测：Close 后 Append/Sync/Read 报错
+
+
+_closed by T-7（评审 T-7R pass @ skiff-fx1 `d026650`、测试签核 T-7T pass @ skiff-fx2 `0c5067e`，交付 `6fb236a` 合入 main `08effa9`）；T-7R 两个 P2 已转 ISSUE-39/40，P3 见 `reviews/T-7-review.md`_

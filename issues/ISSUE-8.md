@@ -1,6 +1,6 @@
 # ISSUE-8 — docs/L1.md 与实现的若干偏差
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
 - **发现时间**: 2026-12-31T10:30:00Z
 - **来源**: 评审
@@ -19,7 +19,7 @@
 
 ## 处置
 
-- [ ] 统一文档与实现措辞（以实现为准）
+- [x] 统一文档与实现措辞（以实现为准）
 
 
 ## 备注
@@ -33,3 +33,6 @@
 
 - docs/L1.md 文档部分：T-6 交付 `19a7316` 已合入 main `3288955`。
 - `internal/storage/types.go` 注释部分：T-7 交付 `6fb236a`（`reviews/T-7-review.md` @ `skiff-fx1` `d026650` pass），待 T-7T 签核后合入再关。
+
+
+_closed by T-7（评审 T-7R pass @ skiff-fx1 `d026650`、测试签核 T-7T pass @ skiff-fx2 `0c5067e`，交付 `6fb236a` 合入 main `08effa9`）；T-7R 两个 P2 已转 ISSUE-39/40，P3 见 `reviews/T-7-review.md`_

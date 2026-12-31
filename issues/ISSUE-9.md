@@ -1,6 +1,6 @@
 # ISSUE-9 — L1 接口对 L3/L4 的表达力缺口
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
 - **发现时间**: 2026-12-31T10:30:00Z
 - **来源**: 评审
@@ -17,4 +17,7 @@
 
 ## 处置
 
-- [ ] 在 LogStore 注释写明「快速回退由上层用 Term+Read 组合实现」「调用方负责限制区间大小」
+- [x] 在 LogStore 注释写明「快速回退由上层用 Term+Read 组合实现」「调用方负责限制区间大小」
+
+
+_closed by T-7（评审 T-7R pass @ skiff-fx1 `d026650`、测试签核 T-7T pass @ skiff-fx2 `0c5067e`，交付 `6fb236a` 合入 main `08effa9`）；T-7R 两个 P2 已转 ISSUE-39/40，P3 见 `reviews/T-7-review.md`_
