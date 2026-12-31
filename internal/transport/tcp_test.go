@@ -191,15 +191,12 @@ func checkOrdered(t *testing.T, dir string, want, got []wire.Message, from uint6
 func TestTCPReconnect(t *testing.T) {
 	colB := newCollector()
 	var peerAddr atomic.Value
-	unreachable := make(chan struct{}, 8)
+	var unreachableCalls atomic.Int32
 	opts := Options{
 		ReconnectMin: 20 * time.Millisecond,
 		ReconnectMax: 50 * time.Millisecond,
 		OnUnreachable: func(c, n uint64) {
-			select {
-			case unreachable <- struct{}{}:
-			default:
-			}
+			unreachableCalls.Add(1)
 		},
 	}
 	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) {
@@ -246,16 +243,28 @@ func TestTCPReconnect(t *testing.T) {
 	t.Cleanup(b2.Stop)
 	peerAddr.Store(b2.Addr())
 
-	sawUnreachable := false
+	sawErrUnreachable := false
 	reDeadline := stopAt.Add(2 * time.Second)
 	for {
-		select {
-		case <-unreachable:
-			sawUnreachable = true
-		default:
-		}
-		if err := fastSend(t, a, 3, 2, []wire.Message{msg}); err != nil && !errors.Is(err, ErrUnreachable) && !errors.Is(err, ErrQueueFull) {
+		err := fastSend(t, a, 3, 2, []wire.Message{msg})
+		if err != nil && !errors.Is(err, ErrUnreachable) && !errors.Is(err, ErrQueueFull) {
 			t.Fatalf("unexpected Send error during reconnect: %v", err)
+		}
+		if errors.Is(err, ErrUnreachable) {
+			sawErrUnreachable = true
+			// P3-2 hard assertion: notifyUnreachable sets the flag and then
+			// invokes the callback synchronously, so by the time Send can
+			// observe ErrUnreachable the callback must have fired >= 1.
+			if unreachableCalls.Load() < 1 {
+				t.Fatalf("Send returned ErrUnreachable but OnUnreachable never called (P3-2)")
+			}
+			// M6 pin: while the flag is set, Send must keep rejecting with
+			// ErrUnreachable (or ErrQueueFull), never nil, until redial.
+			if err2 := a.Send(3, 2, []wire.Message{msg}); err2 == nil {
+				t.Fatalf("Send succeeded while peer unreachable (M6)")
+			} else if !errors.Is(err2, ErrUnreachable) && !errors.Is(err2, ErrQueueFull) {
+				t.Fatalf("unexpected error while unreachable: %v", err2)
+			}
 		}
 		colB.mu.Lock()
 		n := len(colB.msgs)
@@ -268,13 +277,8 @@ func TestTCPReconnect(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	select {
-	case <-unreachable:
-		sawUnreachable = true
-	default:
-	}
-	if !sawUnreachable {
-		t.Log("OnUnreachable not observed (redial may have succeeded before a failed write)")
+	if sawErrUnreachable && unreachableCalls.Load() < 1 {
+		t.Fatalf("ErrUnreachable observed but OnUnreachable count = 0 (P3-2)")
 	}
 	colB.mu.Lock()
 	got := colB.msgs[len(colB.msgs)-1]
@@ -473,5 +477,287 @@ func TestTCPBadFrameClosesConn(t *testing.T) {
 	got := col.wait(t, 1, 3*time.Second)
 	if got[0].LogIndex != 5 || got[0].From != 100 {
 		t.Fatalf("healthy connection message mismatch: %+v", got[0])
+	}
+}
+
+// ---- T-22 additions: T-18R P2-1 / P3-1..P3-4 pins ----
+
+// tempErr is a synthetic temporary accept error (EMFILE-style).
+type tempErr struct{}
+
+func (tempErr) Error() string   { return "synthetic temporary accept error" }
+func (tempErr) Timeout() bool   { return false }
+func (tempErr) Temporary() bool { return true }
+
+// fakeListener feeds scripted Accept results to acceptLoop (white-box).
+type fakeListener struct {
+	mu      sync.Mutex
+	results []acceptResult
+	calls   int
+	closed  chan struct{}
+}
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+func (f *fakeListener) Accept() (net.Conn, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.calls
+	f.calls++
+	if i >= len(f.results) {
+		return nil, net.ErrClosed
+	}
+	r := f.results[i]
+	return r.conn, r.err
+}
+
+func (f *fakeListener) Close() error {
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+	return nil
+}
+
+func (f *fakeListener) Addr() net.Addr { return fakeAddr{} }
+
+func (f *fakeListener) acceptCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+type fakeAddr struct{}
+
+func (fakeAddr) Network() string { return "fake" }
+func (fakeAddr) String() string  { return "fake" }
+
+func TestTCPAcceptTemporaryErrorKeepsServing(t *testing.T) {
+	col := newCollector()
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	tr.mu.Lock()
+	tr.started = true
+	tr.onMsg = col.onMsg
+	tr.mu.Unlock()
+
+	server, client := net.Pipe()
+	fl := &fakeListener{
+		results: []acceptResult{
+			{nil, tempErr{}}, // temporary error: must NOT kill the loop
+			{server, nil},    // real connection afterwards: must be served
+		},
+		closed: make(chan struct{}),
+	}
+	tr.wg.Add(1)
+	go tr.acceptLoop(fl)
+	t.Cleanup(func() { fl.Close(); tr.Stop() })
+
+	// Wait until the loop retried Accept (calls >= 2 means it survived the
+	// temporary error; old implementation returns after the first error).
+	deadline := time.Now().Add(2 * time.Second)
+	for fl.acceptCalls() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("acceptLoop died on temporary error: Accept called %d times, want >=2", fl.acceptCalls())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// The second connection must actually be served: hello + batch.
+	var enc codec.Encoder
+	enc.U64(5)
+	enc.U64(6)
+	client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if err := codec.WriteFrame(client, enc.Bytes()); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if err := wire.WriteBatch(client, []wire.Message{richMsg(wire.Heartbeat, 5, 6, 1, 77)}); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	got := col.wait(t, 1, 2*time.Second)
+	if got[0].LogIndex != 77 {
+		t.Fatalf("delivered wrong message: %+v", got[0])
+	}
+	client.Close()
+
+	// Now Accept yields net.ErrClosed (script exhausted) -> loop must exit.
+	// Stop must return promptly (wg.Wait covers the accept goroutine).
+	stopDone := make(chan struct{})
+	go func() { tr.Stop(); close(stopDone) }()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Stop hung: acceptLoop did not exit on net.ErrClosed")
+	}
+}
+
+func TestTCPUnknownClusterIDDelivered(t *testing.T) {
+	col := newCollector()
+	var addrB string
+	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrB, nil }, Options{})
+	b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := a.Start(nil); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := b.Start(col.onMsg); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	t.Cleanup(func() { a.Stop(); b.Stop() })
+	addrB = b.Addr()
+
+	m := richMsg(wire.AppendEntries, 999888, 42, 2, 9)
+	if err := a.Send(999888, 2, []wire.Message{m}); err != nil {
+		t.Fatalf("Send unknown cluster: %v", err)
+	}
+	got := col.wait(t, 1, 3*time.Second)
+	if got[0].ClusterID != 999888 || got[0].From != 42 || got[0].LogIndex != 9 {
+		t.Fatalf("unknown-cluster message altered: %+v", got[0])
+	}
+}
+
+func TestTCPBadHelloClosesConn(t *testing.T) {
+	col := newCollector()
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := tr.Start(col.onMsg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(tr.Stop)
+
+	for name, payload := range map[string][]byte{
+		"one-u64":  func() []byte { var e codec.Encoder; e.U64(7); return e.Bytes() }(),
+		"garbage":  {0xff, 0xff, 0xff},
+		"trailing": func() []byte { var e codec.Encoder; e.U64(7); e.U64(8); e.U64(9); return e.Bytes() }(),
+	} {
+		conn, err := net.Dial("tcp", tr.Addr())
+		if err != nil {
+			t.Fatalf("%s dial: %v", name, err)
+		}
+		if err := codec.WriteFrame(conn, payload); err != nil {
+			t.Fatalf("%s write hello: %v", name, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err == nil {
+			t.Fatalf("%s: server did not close connection after bad hello", name)
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("%s: server kept connection open (read timeout)", name)
+		}
+		conn.Close()
+	}
+	col.mu.Lock()
+	n := len(col.msgs)
+	col.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("onMsg called %d times on bad-hello connections", n)
+	}
+
+	// healthy connection afterwards still served
+	conn2, err := net.Dial("tcp", tr.Addr())
+	if err != nil {
+		t.Fatalf("dial2: %v", err)
+	}
+	defer conn2.Close()
+	if err := codec.WriteFrame(conn2, helloPayload(7, 100)); err != nil {
+		t.Fatalf("hello2: %v", err)
+	}
+	if err := wire.WriteBatch(conn2, []wire.Message{richMsg(wire.Heartbeat, 7, 100, 1, 5)}); err != nil {
+		t.Fatalf("batch2: %v", err)
+	}
+	got := col.wait(t, 1, 3*time.Second)
+	if got[0].From != 100 || got[0].LogIndex != 5 {
+		t.Fatalf("healthy conn message mismatch: %+v", got[0])
+	}
+}
+
+func TestTCPSendStopConcurrent(t *testing.T) {
+	col := newCollector()
+	var addrB string
+	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrB, nil }, Options{})
+	b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := a.Start(nil); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := b.Start(col.onMsg); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	addrB = b.Addr()
+	t.Cleanup(b.Stop)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				err := a.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, uint64(g*200+i))})
+				if err != nil && !errors.Is(err, ErrStopped) && !errors.Is(err, ErrQueueFull) && !errors.Is(err, ErrUnreachable) {
+					t.Errorf("unexpected Send error: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	time.Sleep(2 * time.Millisecond)
+	a.Stop() // concurrent with the senders; must wait its goroutines, no panic
+	wg.Wait()
+	a.Stop() // idempotent after concurrent use
+}
+
+func TestTCPBackoffSleepInterruptedByStop(t *testing.T) {
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "127.0.0.1:1", nil }, Options{
+		ReconnectMin: 2 * time.Second,
+		ReconnectMax: 2 * time.Second,
+		DialTimeout:  100 * time.Millisecond,
+	})
+	if err := tr.Start(nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// connection refused is immediate on loopback -> writer enters the 2s
+	// backoff sleep right away.
+	if err := tr.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 1)}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	// wait for the unreachable flag: dial failed, writer is now sleeping.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tr.mu.Lock()
+		p := tr.peers[peerKey{1, 2}]
+		tr.mu.Unlock()
+		if p != nil && p.unreachable.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writer never entered backoff")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	tr.Stop()
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Fatalf("Stop took %v (>300ms): backoff sleep not interrupted (M3)", d)
+	}
+}
+
+func TestTCPStopCancelsInFlightDial(t *testing.T) {
+	// TEST-NET blackhole address: dial hangs until DialTimeout (verified
+	// 1.5s timeout on this host). Stop must cancel it, not wait it out.
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "192.0.2.1:1234", nil }, Options{
+		DialTimeout:  3 * time.Second,
+		ReconnectMin: 10 * time.Millisecond,
+	})
+	if err := tr.Start(nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := tr.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 1)}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // let the dial get in flight
+	start := time.Now()
+	tr.Stop()
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("Stop took %v (>500ms): in-flight dial not canceled (P3-1)", d)
 	}
 }
