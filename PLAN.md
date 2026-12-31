@@ -253,7 +253,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 | 编号 | 问题 | 倾向 | 阻塞 |
 |---|---|---|---|
 | C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | **已定（2026-12-31，参照 dragonboat）**：复用 `Hint` 装 ctx，**不加字段、不改 L2 编码**。ctx = 每次读请求新生成的随机非零 `uint64`（deadline 归 L5，不上 wire）。语义：`ReadIndex.Hint = ctx`；leader 记 `readStatus{index, ctx, acks}`；`Heartbeat.Hint = 待确认读的 ctx`；`HeartbeatResp.Hint` 原样回显；`ReadIndexResp{LogIndex, Hint = s.ctx}`（回**请求自己的** ctx——dragonboat `handleReadIndexLeaderConfirmation` 回的是确认那轮心跳的 `m.Hint`，多 ctx 被一次 confirm 放行时老请求会收错 ctx，别学）；follower 转发 `ReadIndex` 时原样带 Hint。写进 `docs/L2.md` §3.3（Hint 在 4 种消息里的含义）与 L3 §3.5。dragonboat 参照：`raftpb.SystemCtx{Low,High}` 拆进 `Message.Hint/HintHigh`（`request.go` `pendingReadIndex.genCtx`、`internal/raft/readindex.go`、`raft.go` `handleLeaderReadIndex`/`handleHeartbeatMessage`/`handleLeaderHeartbeatResp`） | §1.4 / §3.5 定稿与 L5 对接 |
-| C2 | AddNode 要不要要求新节点先追平 | leader 拒绝未追平的 Add（`match >= lastIndex - CatchUpEntries` 才接受，客户端重试）；备选 learner 中间态（超 scope） | §3.7 Add 路径与成员变更用例 |
+| C2 | AddNode 要不要要求新节点先追平 | **已定（2026-12-31，不设守卫）**：AddNode 立即生效——leader 应用后 `setRemote(new, match=0, next=lastIndex+1)`，新节点立刻进 quorum，靠正常复制/`InstallSnapshot` 追平；**不做追平守卫、不加 observer/learner 角色**（`match >= lastIndex - CatchUpEntries` 的守卫行不通：非成员收不到复制，match 永远是 0）。参照 dragonboat 默认行为（`internal/raft/raft.go` `addNode`；它另有 observer 角色走「先观察者追平再转正」，skiff 首版不做）。风险与运维注记写进 L3 §3.7 / §6：追平慢或不可达的新节点会立即拉高 quorum、降可用性；调用方应先确保新节点已启动可达再 Add。一次只允许一个 pending 成员变更、被移除节点不得加回 | §3.7 Add 路径与成员变更用例 |
 | C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
 | C4 | D5「不碰 IO」字面界定 | 修订为「无副作用 / 无时钟 / 无 goroutine，允许只读查询」（LogView 走只读 wal）；备选严格无 IO → L4 预灌结果 | §2.2 边界成立性（不认可则 §3.3/§3.2 改形态） |
 | C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | 增补 `EffectReset` | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
@@ -306,3 +306,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v14：wire 协议加版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本内只许在消息尾部追加字段，不兼容改动必须升版本）+ hello 帧带版本（不符 `wire.ErrVersion` 拒连）；`docs/L2.md` §3.1/§3.2/§5.1/§9 同步
 - 2026-12-31 v15：磁盘格式加版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 帧头部 `uvarint FormatVersion=1`，不符返 `storage.ErrVersion`（快照 `List`/`Open` 上抛不跳过）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
 - 2026-12-31 v16：§11.1 拍板 C1 与 P2-1——ReadIndex 复用 `Hint` 装 ctx（不加字段、不改 L2 编码），`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显，ctx 回显即轮次锚点（参照 dragonboat，回包必须回请求自己的 ctx）
+- 2026-12-31 v17：§11.1 拍板 C2——AddNode 不设追平守卫，立即给投票权，靠正常复制/快照追平（同 dragonboat 默认，不加 observer/learner 角色）
