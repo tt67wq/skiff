@@ -90,21 +90,12 @@ type StateMachine interface {
 | L0 原语 `internal/codec` `internal/fileutil` | ✅ 2026-12-30 | `docs/L0.md` |
 | L1 存储 `internal/storage` `wal` `snapshot` `meta` `memstore` | ✅ 2026-12-30 | `docs/L1.md` |
 
-### L2 消息与传输层 — `internal/wire` `internal/transport`（~800 行）
+### L2 消息与传输层 — `internal/wire` `internal/transport`（~1000 行，细节见 `docs/L2.md`）
 
-- 职责：消息类型定义（PreVote / Vote / AppendEntries / InstallSnapshot / 各类 Resp / 心跳）、手写编解码、
-  TCP 监听与拨号、连接复用与重连、发送队列、失败回调。
-- 接口：
-  ```go
-  type Transport interface {
-      Send(to uint64, msgs []Message) error
-      Start(onMsg func(from uint64, msgs []Message))
-      Stop()
-  }
-  ```
-- 不依赖 Raft 逻辑：对 transport 来说消息只是带类型的字节载荷。
-- 可测性：注入「丢包 / 延迟 / 重排」的 wrapper 必须存在。
-- DoD：回环互发通过；对端断开自动重连；5% 丢包下不阻塞；`-race` 干净。
+- 职责：12 种消息（含 PreVote 两种）的手写编解码、TCP 长连接与重连、发送队列与批量、
+  `MemTransport`（L3 集群测试用）与 `FaultTransport`（丢包/延迟/重排/分区）。
+- 接口：`Transport{Start(onMsg); Send(clusterID, to, msgs) error; Stop()}`；`Send` 永不阻塞，满了丢弃（raft 会重试）。
+- DoD：往返编解码全过；TCP 回环 + 自动重连；5% 丢包下 `Send` 不阻塞；`-race` 干净。
 
 ### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
 
@@ -261,3 +252,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-30 v7：L1 已实现（storage/wal/snapshot/meta/memstore），P1 完成
 - 2026-12-30 v8：**瘦身**：L0/L1 详情移出 §3 只留一行、§8 测试策略压成一段；新增 §7 已完成记录；补 D13（不做时钟抽象）；风险表加「自写 WAL」
 - 2026-12-30 v9：PreVote 纳入第一期（D14）：L2 加两种消息，L3 加预投票
+- 2026-12-30 v10：L2 细节落盘 `docs/L2.md`（12 种消息、PreVote 两种、MemTransport/FaultTransport）
