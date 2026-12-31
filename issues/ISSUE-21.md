@@ -19,3 +19,8 @@
 ## 处置
 
 - [ ] 契约二选一并写进文档：钳制 or 不钳制；同步两实现，消除 Read 分歧
+
+
+## 附注（T-6R 评审 @ `bf89a2c`）
+
+clamp 行为已被**三处测试钉死**：`t6_boundaries_test.go:263 TestCompactBeforeBoundaryBeyondLast`、`wal_test.go` 的 TestModel compact 钳制分支、memstore `t5_coverage_test.go` 的 compact-noop-and-clamp。若最终判「按文档 max(firstIndex,boundary)」，需同步改这三处 + 模型 + docs §3.4。决策时把改动成本算进去。
