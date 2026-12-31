@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tt67wq/skiff/internal/transport"
@@ -530,5 +531,138 @@ func TestMemStopClearsInbox(t *testing.T) {
 	n.mu.Unlock()
 	if ql != 0 {
 		t.Fatalf("queue not drained: %d entries left", ql)
+	}
+}
+
+// TestMemDrainReturnNoConcurrentOnMsg pins the defer-window fix (T-24):
+// after drain's empty-check clears draining and unlocks, the returning
+// drainer must NOT clear draining again — a second Send may already own the
+// flag, and clobbering it lets a third Send start a concurrent drain
+// (same-node onMsg concurrency, breaking the trampoline's serial promise).
+// Deterministic via testHookDrainReturn: no sleeps, pure channel handoffs.
+func TestMemDrainReturnNoConcurrentOnMsg(t *testing.T) {
+	n := New()
+	a, b, c, col := n.Node(1, 1), n.Node(1, 2), n.Node(1, 3), n.Node(1, 9)
+	var active, maxActive, delivered atomic.Int32
+	if err := col.Start(func(msgs []wire.Message) {
+		cur := active.Add(1)
+		for {
+			old := maxActive.Load()
+			if cur <= old || maxActive.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		delivered.Add(int32(len(msgs)))
+		if msgs[0].LogIndex == 2 {
+			entered2 <- struct{}{}
+			<-releaseB // hold B inside onMsg while A returns and C sends
+		}
+		active.Add(-1)
+	}); err != nil {
+		t.Fatalf("Start col: %v", err)
+	}
+	for _, s := range []*Node{a, b, c} {
+		if err := s.Start(nil); err != nil {
+			t.Fatalf("Start sender: %v", err)
+		}
+	}
+	hookReached := make(chan struct{})
+	releaseA := make(chan struct{})
+	entered2 = make(chan struct{})
+	releaseB = make(chan struct{})
+	aDone := make(chan struct{})
+	var hookOnce bool
+	testHookDrainReturn = func() {
+		if !hookOnce { // suspend only A's first drain return
+			hookOnce = true
+			close(hookReached)
+			<-releaseA
+		}
+	}
+	defer func() { testHookDrainReturn = nil }()
+
+	// A: Send msg1; its drain delivers, sees empty, clears draining,
+	// unlocks, then hangs in the hook BEFORE returning.
+	go func() {
+		defer close(aDone)
+		if err := a.Send(1, 9, []wire.Message{msg(1, 9, 1)}); err != nil {
+			t.Errorf("A Send: %v", err)
+		}
+	}()
+	<-hookReached
+	// B: Send msg2 in A's post-unlock window. B must see draining==false,
+	// take ownership and block inside onMsg.
+	bDone := make(chan struct{})
+	go func() {
+		defer close(bDone)
+		if err := b.Send(1, 9, []wire.Message{msg(2, 9, 2)}); err != nil {
+			t.Errorf("B Send: %v", err)
+		}
+	}()
+	<-entered2
+	// Let A finish returning. Buggy defer clears B's draining flag here.
+	close(releaseA)
+	<-aDone
+	// C: Send msg3. With the flag clobbered, C starts a SECOND drain and
+	// runs onMsg concurrently with B (maxActive hits 2 before C.Send even
+	// returns). With the fix, C only enqueues.
+	if err := c.Send(1, 9, []wire.Message{msg(3, 9, 3)}); err != nil {
+		t.Fatalf("C Send: %v", err)
+	}
+	if maxActive.Load() > 1 {
+		close(releaseB)
+		<-bDone
+		t.Fatalf("onMsg ran CONCURRENTLY for same node: maxActive=%d (returning drain clobbered draining)", maxActive.Load())
+	}
+	close(releaseB)
+	<-bDone
+	if got := delivered.Load(); got != 3 {
+		t.Fatalf("delivered %d, want 3", got)
+	}
+	if maxActive.Load() != 1 {
+		t.Fatalf("maxActive=%d, want 1", maxActive.Load())
+	}
+}
+
+// entered2/releaseB hand off between the collector callback and the test
+// body in TestMemDrainReturnNoConcurrentOnMsg (package-level so the closure
+// installed via Start can see them; only that test uses them).
+var entered2, releaseB chan struct{}
+
+// TestMemPanicKeepsNetworkUsable pins the panic-path cleanup: an onMsg panic
+// propagates to the Send caller (no recover), and the network stays usable —
+// draining must be cleared so the next Send delivers synchronously.
+func TestMemPanicKeepsNetworkUsable(t *testing.T) {
+	n := New()
+	s, r := n.Node(1, 1), n.Node(1, 2)
+	var got []uint64
+	boom := true
+	if err := r.Start(func(msgs []wire.Message) {
+		if boom {
+			panic("onMsg boom")
+		}
+		for _, m := range msgs {
+			got = append(got, m.LogIndex)
+		}
+	}); err != nil {
+		t.Fatalf("Start r: %v", err)
+	}
+	if err := s.Start(nil); err != nil {
+		t.Fatalf("Start s: %v", err)
+	}
+	func() {
+		defer func() {
+			if rec := recover(); rec == nil {
+				t.Fatalf("onMsg panic did not propagate to Send caller")
+			}
+		}()
+		_ = s.Send(1, 2, []wire.Message{msg(1, 2, 1)})
+	}()
+	boom = false
+	if err := s.Send(1, 2, []wire.Message{msg(1, 2, 2)}); err != nil {
+		t.Fatalf("Send after panic: %v", err)
+	}
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("network unusable after panic: got %v, want [2] (draining stuck?)", got)
 	}
 }

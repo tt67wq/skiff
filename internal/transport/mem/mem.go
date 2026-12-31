@@ -187,6 +187,11 @@ func (d *Node) Send(clusterID, to uint64, msgs []wire.Message) error {
 	return nil
 }
 
+// testHookDrainReturn, when non-nil, runs in drain after the empty-check
+// has unlocked and before returning. Test-only synchronization point;
+// nil in production (no behavior change).
+var testHookDrainReturn func()
+
 // drain delivers queued batches in the caller's goroutine until empty.
 // The empty-check and the draining=false clear happen in ONE lock section:
 // a concurrent Send that enqueues after we observed empty must see
@@ -206,6 +211,9 @@ func (n *Network) drain() {
 		if len(n.queue) == 0 {
 			n.draining = false
 			n.mu.Unlock()
+			if testHookDrainReturn != nil {
+				testHookDrainReturn()
+			}
 			return
 		}
 		d := n.queue[0]
