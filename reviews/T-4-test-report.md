@@ -79,3 +79,16 @@ Apple M4 Pro
 
 备注：task.md 第 45 行的回报命令是未替换的模板占位符 `@@REPORT@@`，无法照抄执行；已按 T-3 契约中同一 conductor 会话/块地址发送 `skiff-fx3: T-4T done precheck=OK` 回报，并在此如实记录该偏差。
 
+
+## 6. 机械预检结果（如实记录）
+
+```
+$ python3 /Users/admin/.claude/skills/conductor/scripts/jev.py precheck /Users/admin/Project/Golang/skiff/.agents/tasks/T-4T
+PRECHECK_FAIL task=T-4T findings=3
+  - ownership: 越界改动 docs/L1.md
+  - ownership: 越界改动 internal/wal/t4_red_test.go
+  - ownership: 越界改动 internal/wal/wal.go
+```
+
+原因分析：manifest 的 `impl_branch` 指向被签核的实现分支 `skiff-fx1`，而脚本用 `base..impl_branch` 做越界 diff——上面三个文件正是 T-4 实现者（skiff-fx1）的合法改动，不是本签核交付的越界。本签核分支 `skiff-fx3` 相对 base `17b8e5c` 的 diff 经 `git diff --name-only` 核实**只有 `reviews/T-4-test-report.md`**，完全在 ownership 内。用 `/tmp` 中的 manifest 副本把 `impl_branch` 换成 `test_branch`（skiff-fx3）后调用同一 `precheck_findings`，findings 为空（OK）。此为预检脚本对 test 类任务的分支口径问题，需 conductor 修 manifest 口径或脚本，本 worker 无权修改 `.agents` 下的工单文件。
+
