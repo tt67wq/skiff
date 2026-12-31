@@ -1,0 +1,837 @@
+// Package wal implements a segmented write-ahead log for raft entries.
+//
+// Layout: <dir>/000001.seg, <dir>/000002.seg, ...
+// Each segment starts with a 12 byte header (8 byte magic + 4 byte version)
+// followed by records. A record is a codec frame whose payload is either a
+// batch of entries or a position marker (written by Reset).
+package wal
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/tt67wq/skiff/internal/codec"
+	"github.com/tt67wq/skiff/internal/fileutil"
+	"github.com/tt67wq/skiff/internal/storage"
+)
+
+const (
+	// DefaultSegmentSize is the default maximum size of a segment file.
+	DefaultSegmentSize = 64 << 20
+
+	segmentHeaderSize = 12
+	formatVersion     = 1
+
+	recordTypeEntries  = 1
+	recordTypePosition = 2
+)
+
+var magic = [8]byte{'S', 'K', 'I', 'F', 'F', 'W', 'A', 'L'}
+
+// Options configures a Log.
+type Options struct {
+	// SegmentSize is the size at which a new segment is started. Zero selects
+	// DefaultSegmentSize.
+	SegmentSize int64
+}
+
+type recordKind uint8
+
+const (
+	kindEntries recordKind = iota
+	kindPosition
+)
+
+type recordRef struct {
+	kind       recordKind
+	firstIndex uint64
+	lastIndex  uint64
+	term       uint64 // term of lastIndex
+	offset     int64
+	length     int32
+}
+
+type segment struct {
+	num        uint64
+	path       string
+	size       int64
+	firstIndex uint64
+	lastIndex  uint64
+	lastTerm   uint64
+	records    []recordRef
+	f          *os.File
+}
+
+// Log is a segmented write-ahead log implementing storage.LogStore.
+type Log struct {
+	dir         string
+	segmentSize int64
+	segments    []*segment
+	firstIndex  uint64
+	lastIndex   uint64
+	lastTerm    uint64
+	hasPosition bool
+
+	// Position marker written by Reset: it records the term of the snapshot
+	// index so Term(snapshotIndex) keeps working after appends and restarts.
+	posIndex     uint64
+	posTerm      uint64
+	hasPosMarker bool
+}
+
+var _ storage.LogStore = (*Log)(nil)
+
+// Open opens or creates the log in dir.
+func Open(dir string, opts Options) (*Log, error) {
+	if opts.SegmentSize <= 0 {
+		opts.SegmentSize = DefaultSegmentSize
+	}
+	if err := fileutil.MkdirAll(dir); err != nil {
+		return nil, err
+	}
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var nums []uint64
+	for _, de := range des {
+		name := de.Name()
+		if de.IsDir() || !strings.HasSuffix(name, ".seg") {
+			continue
+		}
+		n, perr := strconv.ParseUint(strings.TrimSuffix(name, ".seg"), 10, 64)
+		if perr != nil {
+			continue
+		}
+		nums = append(nums, n)
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+
+	l := &Log{dir: dir, segmentSize: opts.SegmentSize}
+	for i, num := range nums {
+		seg, err := openSegment(dir, num, i == len(nums)-1)
+		if err != nil {
+			l.closeFiles()
+			return nil, err
+		}
+		l.segments = append(l.segments, seg)
+	}
+	l.rebuild()
+	return l, nil
+}
+
+func segmentPath(dir string, num uint64) string {
+	return filepath.Join(dir, fmt.Sprintf("%06d.seg", num))
+}
+
+func headerBytes() []byte {
+	buf := make([]byte, segmentHeaderSize)
+	copy(buf, magic[:])
+	binary.BigEndian.PutUint32(buf[8:12], formatVersion)
+	return buf
+}
+
+func openSegment(dir string, num uint64, last bool) (*segment, error) {
+	path := segmentPath(dir, num)
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	seg := &segment{num: num, path: path, f: f}
+
+	hdr := make([]byte, segmentHeaderSize)
+	n, rerr := f.ReadAt(hdr, 0)
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		f.Close()
+		return nil, rerr
+	}
+	goodMagic := n >= 8 && bytes.Equal(hdr[:8], magic[:])
+	valid := n == segmentHeaderSize && goodMagic &&
+		binary.BigEndian.Uint32(hdr[8:12]) == formatVersion
+	if !valid {
+		if goodMagic && n == segmentHeaderSize {
+			f.Close()
+			return nil, fmt.Errorf("wal: %s: unsupported format version %d",
+				path, binary.BigEndian.Uint32(hdr[8:12]))
+		}
+		// A short file means the process died while the segment was being
+		// created. A full-size file with a bad header is corruption, never
+		// silently reset it.
+		if n == segmentHeaderSize || !last {
+			f.Close()
+			return nil, fmt.Errorf("wal: %s: bad header", path)
+		}
+		if err := f.Truncate(0); err != nil {
+			f.Close()
+			return nil, err
+		}
+		if _, err := f.WriteAt(headerBytes(), 0); err != nil {
+			f.Close()
+			return nil, err
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return nil, err
+		}
+		seg.size = segmentHeaderSize
+		if _, err := f.Seek(seg.size, io.SeekStart); err != nil {
+			f.Close()
+			return nil, err
+		}
+		return seg, nil
+	}
+
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	seg.size = fi.Size()
+	if _, err := f.Seek(segmentHeaderSize, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	cr := &countingReader{r: bufio.NewReaderSize(f, 64<<10), n: segmentHeaderSize}
+	for cr.n < seg.size {
+		start := cr.n
+		payload, err := codec.ReadFrame(cr, codec.MaxFrameSize)
+		if err != nil {
+			if !last {
+				f.Close()
+				return nil, fmt.Errorf("wal: %s: corrupt record at offset %d: %w", path, start, err)
+			}
+			// Torn write at the tail of the last segment: cut it off.
+			if terr := f.Truncate(start); terr != nil {
+				f.Close()
+				return nil, terr
+			}
+			if serr := f.Sync(); serr != nil {
+				f.Close()
+				return nil, serr
+			}
+			seg.size = start
+			break
+		}
+		ref, _, derr := decodeRecord(payload)
+		if derr != nil {
+			f.Close()
+			return nil, fmt.Errorf("wal: %s: bad record at offset %d: %w", path, start, derr)
+		}
+		ref.offset = start
+		ref.length = int32(cr.n - start)
+		seg.records = append(seg.records, ref)
+	}
+	if len(seg.records) > 0 {
+		first := seg.records[0]
+		lastRec := seg.records[len(seg.records)-1]
+		seg.firstIndex = first.firstIndex
+		seg.lastIndex = lastRec.lastIndex
+		seg.lastTerm = lastRec.term
+	}
+	if _, err := f.Seek(seg.size, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return seg, nil
+}
+
+func (l *Log) rebuild() {
+	l.firstIndex = 1
+	l.lastIndex = 0
+	l.lastTerm = 0
+	l.hasPosition = false
+	entriesSeen := false
+	for _, seg := range l.segments {
+		for _, r := range seg.records {
+			if r.kind == kindPosition {
+				l.lastIndex = r.lastIndex
+				l.lastTerm = r.term
+				l.hasPosition = true
+				l.firstIndex = r.lastIndex + 1
+				l.posIndex = r.lastIndex
+				l.posTerm = r.term
+				l.hasPosMarker = true
+				entriesSeen = false
+				continue
+			}
+			if !entriesSeen {
+				l.firstIndex = r.firstIndex
+				entriesSeen = true
+			}
+			l.lastIndex = r.lastIndex
+			l.lastTerm = r.term
+			l.hasPosition = true
+		}
+	}
+}
+
+func (l *Log) closeFiles() {
+	for _, seg := range l.segments {
+		_ = seg.f.Close()
+	}
+}
+
+func (l *Log) nextIndex() uint64 {
+	if l.hasPosition {
+		return l.lastIndex + 1
+	}
+	return 1
+}
+
+// Append implements storage.LogStore.
+func (l *Log) Append(entries []storage.Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if want := l.nextIndex(); entries[0].Index != want {
+		return fmt.Errorf("wal: append starts at %d, want %d", entries[0].Index, want)
+	}
+	for i := 1; i < len(entries); i++ {
+		if entries[i].Index != entries[i-1].Index+1 {
+			return fmt.Errorf("wal: non-contiguous append at %d", entries[i].Index)
+		}
+	}
+	// Split a large batch into several records so that segments stay close
+	// to the configured size.
+	for len(entries) > 0 {
+		n := l.chunkSize(entries)
+		if err := l.appendRecord(entries[:n]); err != nil {
+			return err
+		}
+		entries = entries[n:]
+	}
+	return nil
+}
+
+// chunkSize returns how many of entries fit into one record in the current
+// segment. It returns at least 1.
+func (l *Log) chunkSize(entries []storage.Entry) int {
+	budget := l.segmentSize - segmentHeaderSize - codec.FrameHeaderSize
+	if len(l.segments) > 0 {
+		seg := l.segments[len(l.segments)-1]
+		if len(seg.records) > 0 {
+			if rem := l.segmentSize - seg.size - codec.FrameHeaderSize; rem > 0 {
+				budget = rem
+			}
+		}
+	}
+	if budget <= 0 {
+		budget = 1 << 20
+	}
+	used := int64(2) // record type + entry count
+	for i, ent := range entries {
+		need := int64(uvarintLen(ent.Index) + uvarintLen(ent.Term) +
+			uvarintLen(uint64(ent.Type)) + uvarintLen(uint64(len(ent.Data))) + len(ent.Data))
+		if i > 0 && used+need > budget {
+			return i
+		}
+		used += need
+	}
+	return len(entries)
+}
+
+func uvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func (l *Log) appendRecord(entries []storage.Entry) error {
+	payload := encodeEntries(entries)
+	frameLen := int64(codec.FrameSize(len(payload)))
+	if len(l.segments) > 0 {
+		seg := l.segments[len(l.segments)-1]
+		if len(seg.records) > 0 && seg.size+frameLen > l.segmentSize {
+			if err := l.roll(); err != nil {
+				return err
+			}
+		}
+	}
+	if len(l.segments) == 0 {
+		if err := l.newSegment(); err != nil {
+			return err
+		}
+	}
+	seg := l.segments[len(l.segments)-1]
+	off := seg.size
+	if err := codec.WriteFrame(seg.f, payload); err != nil {
+		// Roll back the partial write so the segment stays consistent.
+		_ = seg.f.Truncate(off)
+		_, _ = seg.f.Seek(off, io.SeekStart)
+		return err
+	}
+	seg.size += frameLen
+	ref := recordRef{
+		kind:       kindEntries,
+		firstIndex: entries[0].Index,
+		lastIndex:  entries[len(entries)-1].Index,
+		term:       entries[len(entries)-1].Term,
+		offset:     off,
+		length:     int32(frameLen),
+	}
+	seg.records = append(seg.records, ref)
+	if seg.firstIndex == 0 {
+		seg.firstIndex = ref.firstIndex
+	}
+	seg.lastIndex = ref.lastIndex
+	seg.lastTerm = ref.term
+	if !l.hasPosition {
+		l.firstIndex = ref.firstIndex
+	}
+	l.lastIndex = ref.lastIndex
+	l.lastTerm = ref.term
+	l.hasPosition = true
+	return nil
+}
+
+func (l *Log) roll() error {
+	seg := l.segments[len(l.segments)-1]
+	if err := seg.f.Sync(); err != nil {
+		return err
+	}
+	return l.newSegment()
+}
+
+func (l *Log) newSegment() error {
+	num := uint64(1)
+	if n := len(l.segments); n > 0 {
+		num = l.segments[n-1].num + 1
+	}
+	path := segmentPath(l.dir, num)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(headerBytes()); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := fileutil.SyncDir(l.dir); err != nil {
+		f.Close()
+		return err
+	}
+	l.segments = append(l.segments, &segment{
+		num:  num,
+		path: path,
+		size: segmentHeaderSize,
+		f:    f,
+	})
+	return nil
+}
+
+// Sync implements storage.LogStore.
+func (l *Log) Sync() error {
+	if len(l.segments) == 0 {
+		return nil
+	}
+	return l.segments[len(l.segments)-1].f.Sync()
+}
+
+func (l *Log) findRecord(index uint64) (si int, ri int, ok bool) {
+	i := sort.Search(len(l.segments), func(i int) bool {
+		return l.segments[i].lastIndex >= index
+	})
+	if i == len(l.segments) {
+		return 0, 0, false
+	}
+	seg := l.segments[i]
+	j := sort.Search(len(seg.records), func(j int) bool {
+		return seg.records[j].lastIndex >= index
+	})
+	if j == len(seg.records) {
+		return 0, 0, false
+	}
+	return i, j, true
+}
+
+// Read implements storage.LogStore.
+func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
+	if !l.hasPosition || from > l.lastIndex || from > to {
+		return nil, nil
+	}
+	if to > l.lastIndex {
+		to = l.lastIndex
+	}
+	if from < l.firstIndex {
+		return nil, storage.ErrCompacted
+	}
+	si, ri, ok := l.findRecord(from)
+	if !ok {
+		return nil, nil
+	}
+	ei, ej, ok := l.findRecord(to)
+	if !ok {
+		return nil, nil
+	}
+	var out []storage.Entry
+	for s := si; s <= ei; s++ {
+		seg := l.segments[s]
+		startOff := seg.records[0].offset
+		if s == si {
+			startOff = seg.records[ri].offset
+		}
+		endOff := seg.records[len(seg.records)-1].offset +
+			int64(seg.records[len(seg.records)-1].length)
+		if s == ei {
+			endOff = seg.records[ej].offset + int64(seg.records[ej].length)
+		}
+		entries, err := seg.readEntries(startOff, endOff)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.Index >= from && e.Index <= to {
+				out = append(out, e)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *segment) readEntries(start, end int64) ([]storage.Entry, error) {
+	if end <= start {
+		return nil, nil
+	}
+	buf := make([]byte, end-start)
+	if _, err := s.f.ReadAt(buf, start); err != nil {
+		return nil, err
+	}
+	var out []storage.Entry
+	for off := 0; off < len(buf); {
+		n, err := codec.ScanFrame(buf[off:])
+		if err != nil {
+			return nil, fmt.Errorf("wal: %s: %w", s.path, err)
+		}
+		payload := buf[off+codec.FrameHeaderSize : off+n]
+		_, entries, err := decodeRecord(payload)
+		if err != nil {
+			return nil, fmt.Errorf("wal: %s: %w", s.path, err)
+		}
+		out = append(out, entries...)
+		off += n
+	}
+	return out, nil
+}
+
+// Term implements storage.LogStore.
+func (l *Log) Term(index uint64) (uint64, error) {
+	if !l.hasPosition || index > l.lastIndex {
+		return 0, storage.ErrNotFound
+	}
+	if l.hasPosMarker && index == l.posIndex {
+		return l.posTerm, nil
+	}
+	if index == l.lastIndex {
+		return l.lastTerm, nil
+	}
+	if index < l.firstIndex {
+		return 0, storage.ErrCompacted
+	}
+	entries, err := l.Read(index, index)
+	if err != nil {
+		return 0, err
+	}
+	if len(entries) == 0 {
+		return 0, storage.ErrNotFound
+	}
+	return entries[0].Term, nil
+}
+
+// TruncateAfter implements storage.LogStore.
+func (l *Log) TruncateAfter(last uint64) error {
+	if !l.hasPosition || last >= l.lastIndex {
+		return nil
+	}
+	if last > 0 && last < l.firstIndex {
+		if !(l.hasPosMarker && last == l.posIndex) {
+			return storage.ErrCompacted
+		}
+	}
+	if last == 0 {
+		return l.Reset(0, 0)
+	}
+	var newTerm uint64
+	{
+		t, err := l.Term(last)
+		if err != nil {
+			return err
+		}
+		newTerm = t
+	}
+	si, ri, ok := l.findRecord(last)
+	if !ok {
+		return storage.ErrNotFound
+	}
+	for i := len(l.segments) - 1; i > si; i-- {
+		seg := l.segments[i]
+		_ = seg.f.Close()
+		if err := os.Remove(seg.path); err != nil {
+			return err
+		}
+	}
+	l.segments = l.segments[:si+1]
+	seg := l.segments[si]
+	ref := seg.records[ri]
+	var newSize int64
+	if last == ref.lastIndex {
+		newSize = ref.offset + int64(ref.length)
+		if err := seg.f.Truncate(newSize); err != nil {
+			return err
+		}
+		seg.records = seg.records[:ri+1]
+	} else {
+		entries, err := seg.readEntries(ref.offset, ref.offset+int64(ref.length))
+		if err != nil {
+			return err
+		}
+		keep := entries[:last-ref.firstIndex+1]
+		payload := encodeEntries(keep)
+		frame := frameBytes(payload)
+		if _, err := seg.f.WriteAt(frame, ref.offset); err != nil {
+			return err
+		}
+		newSize = ref.offset + int64(len(frame))
+		if err := seg.f.Truncate(newSize); err != nil {
+			return err
+		}
+		seg.records[ri].lastIndex = last
+		seg.records[ri].term = keep[len(keep)-1].Term
+		seg.records[ri].length = int32(len(frame))
+		seg.records = seg.records[:ri+1]
+	}
+	if err := seg.f.Sync(); err != nil {
+		return err
+	}
+	if _, err := seg.f.Seek(newSize, io.SeekStart); err != nil {
+		return err
+	}
+	seg.size = newSize
+	seg.lastIndex = last
+	seg.lastTerm = newTerm
+	l.lastIndex = last
+	l.lastTerm = newTerm
+	return fileutil.SyncDir(l.dir)
+}
+
+// CompactBefore implements storage.LogStore.
+func (l *Log) CompactBefore(boundary uint64) error {
+	if !l.hasPosition || boundary <= l.firstIndex {
+		return nil
+	}
+	if boundary > l.lastIndex {
+		boundary = l.lastIndex
+	}
+	keep := 0
+	for keep < len(l.segments) && l.segments[keep].lastIndex < boundary {
+		keep++
+	}
+	for i := 0; i < keep; i++ {
+		seg := l.segments[i]
+		_ = seg.f.Close()
+		if err := os.Remove(seg.path); err != nil {
+			return err
+		}
+	}
+	if keep > 0 {
+		l.segments = l.segments[keep:]
+		if err := fileutil.SyncDir(l.dir); err != nil {
+			return err
+		}
+	}
+	l.firstIndex = boundary
+	return nil
+}
+
+// Reset implements storage.LogStore.
+func (l *Log) Reset(index, term uint64) error {
+	for _, seg := range l.segments {
+		_ = seg.f.Close()
+		if err := os.Remove(seg.path); err != nil {
+			return err
+		}
+	}
+	l.segments = nil
+	if err := fileutil.SyncDir(l.dir); err != nil {
+		return err
+	}
+	if err := l.newSegment(); err != nil {
+		return err
+	}
+	seg := l.segments[0]
+	payload := encodePosition(index, term)
+	off := seg.size
+	if err := codec.WriteFrame(seg.f, payload); err != nil {
+		return err
+	}
+	frameLen := int64(codec.FrameSize(len(payload)))
+	seg.size += frameLen
+	seg.records = append(seg.records, recordRef{
+		kind:       kindPosition,
+		firstIndex: index,
+		lastIndex:  index,
+		term:       term,
+		offset:     off,
+		length:     int32(frameLen),
+	})
+	seg.firstIndex = index
+	seg.lastIndex = index
+	seg.lastTerm = term
+	l.firstIndex = index + 1
+	l.lastIndex = index
+	l.lastTerm = term
+	l.hasPosition = true
+	l.posIndex = index
+	l.posTerm = term
+	l.hasPosMarker = true
+	return seg.f.Sync()
+}
+
+// FirstIndex implements storage.LogStore.
+func (l *Log) FirstIndex() uint64 { return l.firstIndex }
+
+// Last implements storage.LogStore.
+func (l *Log) Last() (uint64, uint64, bool) {
+	return l.lastIndex, l.lastTerm, l.hasPosition
+}
+
+// Close implements storage.LogStore.
+func (l *Log) Close() error {
+	var err error
+	for _, seg := range l.segments {
+		if cerr := seg.f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	l.segments = nil
+	return err
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func encodeEntries(entries []storage.Entry) []byte {
+	var e codec.Encoder
+	e.U64(recordTypeEntries)
+	e.U64(uint64(len(entries)))
+	for _, ent := range entries {
+		e.U64(ent.Index)
+		e.U64(ent.Term)
+		e.U64(uint64(ent.Type))
+		e.PutBytes(ent.Data)
+	}
+	return e.Bytes()
+}
+
+func encodePosition(index, term uint64) []byte {
+	var e codec.Encoder
+	e.U64(recordTypePosition)
+	e.U64(index)
+	e.U64(term)
+	return e.Bytes()
+}
+
+func decodeRecord(payload []byte) (recordRef, []storage.Entry, error) {
+	d := codec.NewDecoder(payload)
+	typ, err := d.U64()
+	if err != nil {
+		return recordRef{}, nil, err
+	}
+	switch typ {
+	case recordTypeEntries:
+		n, err := d.U64()
+		if err != nil {
+			return recordRef{}, nil, err
+		}
+		if n == 0 {
+			return recordRef{}, nil, codec.ErrCorrupt
+		}
+		ref := recordRef{kind: kindEntries}
+		entries := make([]storage.Entry, 0, n)
+		for i := uint64(0); i < n; i++ {
+			index, err := d.U64()
+			if err != nil {
+				return recordRef{}, nil, err
+			}
+			term, err := d.U64()
+			if err != nil {
+				return recordRef{}, nil, err
+			}
+			et, err := d.U64()
+			if err != nil {
+				return recordRef{}, nil, err
+			}
+			data, err := d.Bytes()
+			if err != nil {
+				return recordRef{}, nil, err
+			}
+			if i == 0 {
+				ref.firstIndex = index
+			} else if index != ref.lastIndex+1 {
+				return recordRef{}, nil, codec.ErrCorrupt
+			}
+			ref.lastIndex = index
+			ref.term = term
+			entries = append(entries, storage.Entry{
+				Index: index,
+				Term:  term,
+				Type:  storage.EntryType(et),
+				Data:  append([]byte(nil), data...),
+			})
+		}
+		if err := d.Done(); err != nil {
+			return recordRef{}, nil, err
+		}
+		return ref, entries, nil
+	case recordTypePosition:
+		index, err := d.U64()
+		if err != nil {
+			return recordRef{}, nil, err
+		}
+		term, err := d.U64()
+		if err != nil {
+			return recordRef{}, nil, err
+		}
+		if err := d.Done(); err != nil {
+			return recordRef{}, nil, err
+		}
+		return recordRef{
+			kind:       kindPosition,
+			firstIndex: index,
+			lastIndex:  index,
+			term:       term,
+		}, nil, nil
+	default:
+		return recordRef{}, nil, codec.ErrCorrupt
+	}
+}
+
+func frameBytes(payload []byte) []byte {
+	var buf bytes.Buffer
+	buf.Grow(codec.FrameSize(len(payload)))
+	_ = codec.WriteFrame(&buf, payload)
+	return buf.Bytes()
+}

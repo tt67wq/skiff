@@ -236,7 +236,7 @@ type StateMachine interface {
 | 阶段 | 完成层 | 验收 | 估时 |
 |---|---|---|---|
 | P0 | L0 | 编解码 / 帧 / 原子写单测通过 ✅ 2026-12-30 | 0.5 周 |
-| P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 | 1 周 |
+| P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 ✅ 2026-12-30 | 1 周 |
 | P2 | L2 | TCP 传输回环、重连、丢包注入通过 | 1 周 |
 | P3 | L3 | **内存 3 节点集群**选主 + 复制跑通，不变量全过 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
@@ -300,3 +300,4 @@ type StateMachine interface {
 - 2026-12-30 v4：L0 已实现（internal/codec + internal/fileutil），P0 完成
 - 2026-12-30 v5：新增 D12（不做 VFS，可替换边界放 L1 接口）
 - 2026-12-30 v6：L1 细节落盘 docs/L1.md；Append/Sync 拆分；磁盘布局改为每节点一目录，快照 meta 内嵌
+- 2026-12-30 v7：L1 已实现（storage/wal/snapshot/meta/memstore），P1 完成
