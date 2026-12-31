@@ -39,3 +39,8 @@ L3/L4 用 memstore 写的测试与真实 wal 行为分叉（日志匹配 `prevLo
 
 - [ ] 修 memstore：Reset 后保留位置标记语义（Term / TruncateAfter 与 wal 一致）
 - [ ] 补测试：Reset + Append + Term(posIndex) / TruncateAfter(posIndex)
+
+
+## 备注
+
+- T-3（`reviews/T-3-tests.md` @ `734e8ad`）独立复现同一问题（P2-2），并指出文档 §10 调整 1 未同步 memstore。

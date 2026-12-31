@@ -27,3 +27,8 @@ grep -rn '"os"' --include='*.go' internal/ | grep -v _test
 ## 处置
 
 - [ ] 二选一：把读/删原语补进 fileutil；或修订 D12 措辞为「文件系统写原语只在 fileutil」
+
+
+## 备注
+
+- T-3（P3-5）记录同一 `os` 直调问题，并指出其影响：无法用内存盘注入 IO 错误。
