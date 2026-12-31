@@ -86,6 +86,12 @@ type Log struct {
 	posIndex     uint64
 	posTerm      uint64
 	hasPosMarker bool
+
+	// broken is set when an operation fails after its on-disk state changed
+	// in a way the in-memory index cannot track (e.g. the segment rename in
+	// prependPosition succeeded but rebinding the file handle failed). All
+	// public operations then fail; the caller must Close and reopen.
+	broken error
 }
 
 var _ storage.LogStore = (*Log)(nil)
@@ -323,6 +329,9 @@ func (l *Log) nextIndex() uint64 {
 
 // Append implements storage.LogStore.
 func (l *Log) Append(entries []storage.Entry) error {
+	if l.broken != nil {
+		return l.broken
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -471,6 +480,9 @@ func (l *Log) newSegment() error {
 
 // Sync implements storage.LogStore.
 func (l *Log) Sync() error {
+	if l.broken != nil {
+		return l.broken
+	}
 	if len(l.segments) == 0 {
 		return nil
 	}
@@ -500,6 +512,9 @@ func (l *Log) findRecord(index uint64) (si int, ri int, ok bool) {
 
 // Read implements storage.LogStore.
 func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
+	if l.broken != nil {
+		return nil, l.broken
+	}
 	if !l.hasPosition || from > l.lastIndex || from > to {
 		return nil, nil
 	}
@@ -597,6 +612,9 @@ func (s *segment) readEntries(start, end int64) ([]storage.Entry, error) {
 
 // Term implements storage.LogStore.
 func (l *Log) Term(index uint64) (uint64, error) {
+	if l.broken != nil {
+		return 0, l.broken
+	}
 	if !l.hasPosition || index > l.lastIndex {
 		return 0, storage.ErrNotFound
 	}
@@ -621,6 +639,9 @@ func (l *Log) Term(index uint64) (uint64, error) {
 
 // TruncateAfter implements storage.LogStore.
 func (l *Log) TruncateAfter(last uint64) error {
+	if l.broken != nil {
+		return l.broken
+	}
 	if !l.hasPosition || last >= l.lastIndex {
 		return nil
 	}
@@ -730,6 +751,9 @@ func (l *Log) TruncateAfter(last uint64) error {
 
 // CompactBefore implements storage.LogStore.
 func (l *Log) CompactBefore(boundary uint64) error {
+	if l.broken != nil {
+		return l.broken
+	}
 	if !l.hasPosition || boundary <= l.firstIndex {
 		return nil
 	}
@@ -740,6 +764,16 @@ func (l *Log) CompactBefore(boundary uint64) error {
 	for keep < len(l.segments) && l.segments[keep].lastIndex < boundary {
 		keep++
 	}
+	if keep > 0 && l.hasPosMarker && l.segments[keep-1].lastIndex >= l.posIndex {
+		// The segments about to be deleted carry the position marker.
+		// Persist it into the new head segment FIRST (tmp + fsync + rename
+		// + SyncDir); only then delete the old segments (ISSUE-25). A crash
+		// at any point leaves the marker either in the old segment or in
+		// the new head, so Term(posIndex) always survives a restart.
+		if err := l.prependPosition(l.segments[keep], l.posIndex, l.posTerm); err != nil {
+			return err
+		}
+	}
 	for i := 0; i < keep; i++ {
 		seg := l.segments[i]
 		_ = seg.f.Close()
@@ -748,18 +782,9 @@ func (l *Log) CompactBefore(boundary uint64) error {
 		}
 	}
 	if keep > 0 {
-		markerLost := l.hasPosMarker && l.segments[keep-1].lastIndex >= l.posIndex
 		l.segments = l.segments[keep:]
 		if err := fileutil.SyncDir(l.dir); err != nil {
 			return err
-		}
-		if markerLost {
-			// The deleted segments carried the position marker. Re-write it
-			// at the head of the new first segment so Term(posIndex) and the
-			// snapshot-point semantics survive a restart (ISSUE-18).
-			if err := l.prependPosition(l.posIndex, l.posTerm); err != nil {
-				return err
-			}
 		}
 	}
 	l.firstIndex = boundary
@@ -767,15 +792,15 @@ func (l *Log) CompactBefore(boundary uint64) error {
 }
 
 // prependPosition inserts a position record in front of the existing records
-// of the first segment. The old content is copied into a fresh segment file
-// that is atomically renamed over it, so a crash leaves either the old file
-// or the new one; the synced entries are never overwritten in place.
-func (l *Log) prependPosition(index, term uint64) error {
-	if len(l.segments) == 0 {
-		// Everything was compacted away: a marker-only segment is enough.
-		return l.resetTo(index, term)
-	}
-	seg := l.segments[0]
+// of seg. The old content is streamed into a fresh segment file that is
+// atomically renamed over it, so a crash leaves either the old file or the
+// new one; the synced entries are never overwritten in place.
+//
+// If the rename succeeded but rebinding the file handle fails, the on-disk
+// layout no longer matches the in-memory index and the old handle refers to
+// the unlinked inode; the Log is marked broken and every later operation
+// fails until it is reopened.
+func (l *Log) prependPosition(seg *segment, index, term uint64) error {
 	payload := encodePosition(index, term)
 	frame := frameBytes(payload)
 	frameLen := int64(len(frame))
@@ -795,11 +820,9 @@ func (l *Log) prependPosition(index, term uint64) error {
 	if _, err := f.Write(frame); err != nil {
 		return fail(err)
 	}
-	old := make([]byte, seg.size-segmentHeaderSize)
-	if _, err := seg.f.ReadAt(old, segmentHeaderSize); err != nil {
-		return fail(err)
-	}
-	if _, err := f.Write(old); err != nil {
+	// Stream the old content instead of buffering the whole segment (a
+	// default-size segment would allocate 64 MiB).
+	if _, err := io.Copy(f, io.NewSectionReader(seg.f, segmentHeaderSize, seg.size-segmentHeaderSize)); err != nil {
 		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
@@ -817,12 +840,16 @@ func (l *Log) prependPosition(index, term uint64) error {
 		return err
 	}
 	// Rebind the segment to the renamed file and shift the in-memory index.
+	// Past the rename the disk state is the new layout; a failure here
+	// cannot be rolled back in memory, so poison the Log instead.
 	if err := seg.f.Close(); err != nil {
-		return err
+		l.broken = fmt.Errorf("wal: marker migration rebind failed, reopen required: %w", err)
+		return l.broken
 	}
 	nf, err := os.OpenFile(seg.path, os.O_RDWR, 0o644)
 	if err != nil {
-		return err
+		l.broken = fmt.Errorf("wal: marker migration rebind failed, reopen required: %w", err)
+		return l.broken
 	}
 	seg.f = nf
 	for i := range seg.records {
@@ -840,7 +867,8 @@ func (l *Log) prependPosition(index, term uint64) error {
 	seg.firstIndex = index
 	seg.size += frameLen
 	if _, err := seg.f.Seek(seg.size, io.SeekStart); err != nil {
-		return err
+		l.broken = fmt.Errorf("wal: marker migration rebind failed, reopen required: %w", err)
+		return l.broken
 	}
 	l.rebuild()
 	return nil
@@ -848,31 +876,43 @@ func (l *Log) prependPosition(index, term uint64) error {
 
 // Reset implements storage.LogStore.
 func (l *Log) Reset(index, term uint64) error {
+	if l.broken != nil {
+		return l.broken
+	}
 	return l.resetTo(index, term)
 }
 
-// resetTo drops every segment and writes a fresh position marker.
+// resetTo writes a fresh marker-only segment and then drops every old
+// segment. The new segment (highest number) is persisted FIRST — header,
+// marker frame, fsync, SyncDir — and only then are the old segments deleted
+// (ISSUE-20). A crash at any point leaves either the pre-operation log or
+// the new marker as the last segment, never a fresh-empty directory.
 func (l *Log) resetTo(index, term uint64) error {
-	for _, seg := range l.segments {
-		_ = seg.f.Close()
-		if err := os.Remove(seg.path); err != nil {
-			return err
-		}
-	}
-	l.segments = nil
-	if err := fileutil.SyncDir(l.dir); err != nil {
-		return err
-	}
 	if err := l.newSegment(); err != nil {
 		return err
 	}
-	seg := l.segments[0]
+	seg := l.segments[len(l.segments)-1]
 	payload := encodePosition(index, term)
 	off := seg.size
 	if err := codec.WriteFrame(seg.f, payload); err != nil {
 		return err
 	}
 	frameLen := int64(codec.FrameSize(len(payload)))
+	if err := seg.f.Sync(); err != nil {
+		return err
+	}
+	// The marker is durable; drop the old segments now.
+	old := l.segments[:len(l.segments)-1]
+	for _, o := range old {
+		_ = o.f.Close()
+		if err := os.Remove(o.path); err != nil {
+			return err
+		}
+	}
+	l.segments = l.segments[len(l.segments)-1:]
+	if err := fileutil.SyncDir(l.dir); err != nil {
+		return err
+	}
 	seg.size += frameLen
 	seg.records = append(seg.records, recordRef{
 		kind:       kindPosition,
@@ -892,7 +932,7 @@ func (l *Log) resetTo(index, term uint64) error {
 	l.posIndex = index
 	l.posTerm = term
 	l.hasPosMarker = index > 0
-	return seg.f.Sync()
+	return nil
 }
 
 // FirstIndex implements storage.LogStore.
