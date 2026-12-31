@@ -761,3 +761,145 @@ func TestTCPStopCancelsInFlightDial(t *testing.T) {
 		t.Fatalf("Stop took %v (>500ms): in-flight dial not canceled (P3-1)", d)
 	}
 }
+
+func TestTCPWriteDeadlineClosesStuckConn(t *testing.T) {
+	// M5 pin: peer accepts but never reads; the socket buffer fills and the
+	// writer's SetWriteDeadline(WriteTimeout) must fire, closing the conn
+	// and flagging the peer unreachable. Without the deadline the writer
+	// would block forever and OnUnreachable would never fire.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	var held []net.Conn
+	var heldMu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			heldMu.Lock()
+			held = append(held, c) // accept but never read
+			heldMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		heldMu.Lock()
+		for _, c := range held {
+			c.Close()
+		}
+		heldMu.Unlock()
+	})
+
+	var unreachableCalls atomic.Int32
+	addr := ln.Addr().String()
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addr, nil }, Options{
+		WriteTimeout: 100 * time.Millisecond,
+		ReconnectMin: 10 * time.Millisecond,
+		ReconnectMax: 20 * time.Millisecond,
+		OnUnreachable: func(c, n uint64) {
+			unreachableCalls.Add(1)
+		},
+	})
+	if err := tr.Start(nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(tr.Stop)
+
+	big := make([]byte, 512*1024)
+	deadline := time.Now().Add(5 * time.Second)
+	for unreachableCalls.Load() == 0 {
+		m := wire.Message{Type: wire.AppendEntries, ClusterID: 1, From: 1, To: 2,
+			Entries: []storage.Entry{{Index: 1, Term: 1, Data: big}}}
+		err := tr.Send(1, 2, []wire.Message{m})
+		if err != nil && !errors.Is(err, ErrQueueFull) && !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("Send: %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("write deadline never fired within 5s (M5: SetWriteDeadline missing?)")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestTCPWriteDeadlineRefreshedAfterIdle(t *testing.T) {
+	// M5 pin (companion): every batch write must refresh the write deadline.
+	// If only hello sets it, the absolute deadline expires while the conn
+	// sits idle and the next batch write fails, silently dropping the batch.
+	// Correct impl: deliver after an idle gap longer than WriteTimeout.
+	col := newCollector()
+	var addrB string
+	a := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return addrB, nil }, Options{
+		WriteTimeout: 100 * time.Millisecond,
+		ReconnectMin: 10 * time.Millisecond,
+	})
+	b := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := a.Start(nil); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := b.Start(col.onMsg); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	t.Cleanup(func() { a.Stop(); b.Stop() })
+	addrB = b.Addr()
+
+	if err := a.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 1)}); err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	col.wait(t, 1, 3*time.Second)
+	time.Sleep(250 * time.Millisecond) // idle > WriteTimeout: hello's deadline expires
+	if err := a.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 2)}); err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	got := col.wait(t, 2, 3*time.Second)
+	if got[1].LogIndex != 2 {
+		t.Fatalf("post-idle message mismatch: %+v", got[1])
+	}
+}
+
+func TestTCPUnreachableRejectsSend(t *testing.T) {
+	// M6 pin (deterministic): set the peer's unreachable flag directly
+	// (white-box) and assert Send rejects with ErrUnreachable and does not
+	// enqueue. No timing dependence on the writer's dial/backoff cadence.
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "127.0.0.1:1", nil }, Options{
+		ReconnectMin: time.Hour, // keep the writer asleep for the whole test
+		ReconnectMax: time.Hour,
+		DialTimeout:  100 * time.Millisecond,
+	})
+	if err := tr.Start(nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(tr.Stop)
+	// create the peer via a first Send (dial fails fast: connection refused)
+	if err := tr.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, 1)}); err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	var p *outbound
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tr.mu.Lock()
+		p = tr.peers[peerKey{1, 2}]
+		tr.mu.Unlock()
+		if p != nil && p.unreachable.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("peer never became unreachable")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The trigger Send legitimately enqueued before the first dial failed
+	// (flag is set only on failure); snapshot the queue, then assert the
+	// rejected Sends add nothing.
+	base := len(p.queue)
+	for i := 0; i < 5; i++ {
+		if err := tr.Send(1, 2, []wire.Message{richMsg(wire.Heartbeat, 1, 1, 2, uint64(i))}); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("Send while unreachable = %v, want ErrUnreachable (M6)", err)
+		}
+	}
+	if n := len(p.queue); n != base {
+		t.Fatalf("unreachable Sends enqueued %d extra batches, want 0 (M6)", n-base)
+	}
+}
