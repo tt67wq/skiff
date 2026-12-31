@@ -83,8 +83,21 @@ func TestFaultDropsAndPartitions(t *testing.T) {
 		t.Fatalf("empty Send = %v, want nil", err)
 	}
 
-	// partition pair (1,1)<->(1,2) cut; other pairs pass
-	s2, _, rec2 := pair(t)
+	// partition pair (1,1)<->(1,2) cut; other pairs on the SAME network pass
+	// (T-19R P3-3: the old dead-code placeholder never registered (1,3) on
+	// this network; build the network explicitly so it can be shared).
+	net2 := mem.New()
+	s2 := net2.Node(1, 1)
+	r2 := net2.Node(1, 2)
+	rec2 := &safeRec{}
+	if err := r2.Start(rec2.onMsg); err != nil {
+		t.Fatalf("Start r2: %v", err)
+	}
+	n3 := net2.Node(1, 3)
+	rec3same := &safeRec{}
+	if err := n3.Start(rec3same.onMsg); err != nil {
+		t.Fatalf("Start n3: %v", err)
+	}
 	f2 := NewFault(s2, FaultOptions{
 		SelfClusterID: 1, SelfNodeID: 1, Seed: 1,
 		PartitionPairs: [][2]Peer{{{ClusterID: 1, NodeID: 1}, {ClusterID: 1, NodeID: 2}}},
@@ -98,13 +111,22 @@ func TestFaultDropsAndPartitions(t *testing.T) {
 	if got := rec2.snapshot(); len(got) != 0 {
 		t.Fatalf("partitioned pair delivered %d", len(got))
 	}
-	// register (1,3); Self=(1,1) -> (1,3) is not in the pairs
-	n3rec := &safeRec{}
-	// reach the same Network via a fresh fault on a new pair is complex;
-	// instead assert non-matching pair on a fresh network:
-	s3, r3, rec3 := pair(t)
-	_ = n3rec
-	_ = r3
+	// (1,3) registered on the SAME network: neither (1,1)->(1,3) nor
+	// (1,3)->(1,2) is in the cut pairs, both must deliver.
+	if err := s2.Send(1, 3, []wire.Message{msg(1, 3, 9)}); err != nil {
+		t.Fatalf("same-network 1->3 Send: %v", err)
+	}
+	if got := rec3same.snapshot(); len(got) != 1 || got[0] != 9 {
+		t.Fatalf("same-network (1,3) affected by (1,1)-(1,2) partition: got %v, want [9]", got)
+	}
+	if err := n3.Send(1, 2, []wire.Message{msg(3, 2, 10)}); err != nil {
+		t.Fatalf("same-network 3->2 Send: %v", err)
+	}
+	if got := rec2.snapshot(); len(got) != 1 || got[0] != 10 {
+		t.Fatalf("same-network 3->2 blocked: got %v, want [10]", got)
+	}
+	// non-matching pair on a fresh network still passes (kept from before)
+	s3, _, rec3 := pair(t)
 	f3 := NewFault(s3, FaultOptions{
 		SelfClusterID: 1, SelfNodeID: 1, Seed: 1,
 		PartitionPairs: [][2]Peer{{{ClusterID: 9, NodeID: 9}, {ClusterID: 9, NodeID: 8}}},

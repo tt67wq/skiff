@@ -2,7 +2,9 @@ package mem
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/tt67wq/skiff/internal/transport"
@@ -80,6 +82,52 @@ func TestMemThreeNodesExchange(t *testing.T) {
 			}
 		}
 	}
+
+	// FIFO under re-entrant backlog (T-19R P2-1 M2): the exchange above never
+	// queues more than one batch, so FIFO vs LIFO is indistinguishable there.
+	// Here b's callback enqueues a self-delivery and two batches for c while
+	// the outer drain is running: queue depth > 1 per target, order must hold.
+	n2 := New()
+	a2, b2, c2 := n2.Node(1, 1), n2.Node(1, 2), n2.Node(1, 3)
+	var gotB, gotC []uint64
+	if err := b2.Start(func(msgs []wire.Message) {
+		for _, m := range msgs {
+			gotB = append(gotB, m.LogIndex)
+			if m.LogIndex == 0 {
+				if err := b2.Send(1, 2, []wire.Message{msg(2, 2, 1)}); err != nil {
+					t.Errorf("re-entrant self Send: %v", err)
+				}
+				if err := b2.Send(1, 3, []wire.Message{msg(2, 3, 10)}); err != nil {
+					t.Errorf("re-entrant Send c10: %v", err)
+				}
+				if err := b2.Send(1, 3, []wire.Message{msg(2, 3, 11)}); err != nil {
+					t.Errorf("re-entrant Send c11: %v", err)
+				}
+			}
+		}
+	}); err != nil {
+		t.Fatalf("Start b2: %v", err)
+	}
+	if err := c2.Start(func(msgs []wire.Message) {
+		for _, m := range msgs {
+			gotC = append(gotC, m.LogIndex)
+		}
+	}); err != nil {
+		t.Fatalf("Start c2: %v", err)
+	}
+	if err := a2.Start(nil); err != nil {
+		t.Fatalf("Start a2: %v", err)
+	}
+	if err := a2.Send(1, 2, []wire.Message{msg(1, 2, 0)}); err != nil {
+		t.Fatalf("Send a2: %v", err)
+	}
+	if len(gotB) != 2 || gotB[0] != 0 || gotB[1] != 1 {
+		t.Fatalf("backlog FIFO to self: gotB=%v, want [0 1]", gotB)
+	}
+	if len(gotC) != 2 || gotC[0] != 10 || gotC[1] != 11 {
+		t.Fatalf("backlog FIFO to third node: gotC=%v, want [10 11]", gotC)
+	}
+
 	for id := uint64(1); id <= 3; id++ {
 		nodes[id].Stop()
 	}
@@ -291,5 +339,196 @@ func TestMemDropRateSeed(t *testing.T) {
 		if ok {
 			t.Fatalf("DropRate(2) clamped to 1: msg %d delivered", i)
 		}
+	}
+}
+
+// TestMemConcurrentSendNoLoss pins the P1-1 atomicity contract: once every
+// concurrent Send has returned nil, every batch must be delivered — the
+// empty-check and the draining=false clear must happen in one lock section,
+// or a tail-window enqueue is orphaned (T-19R P1-1). 8 senders × 200 rounds,
+// barrier-synchronized per round; after each round's barrier the delivered
+// count must equal the previous count + 8 (each Send returned nil).
+func TestMemConcurrentSendNoLoss(t *testing.T) {
+	const senders, rounds = 8, 200
+	n := New()
+	col := n.Node(1, 9)
+	var mu sync.Mutex
+	got := make(map[uint64]int)
+	total := 0
+	if err := col.Start(func(msgs []wire.Message) {
+		mu.Lock()
+		for _, m := range msgs {
+			got[m.LogIndex]++
+			total++
+		}
+		mu.Unlock()
+	}); err != nil {
+		t.Fatalf("Start collector: %v", err)
+	}
+	ss := make([]*Node, senders)
+	for i := range ss {
+		ss[i] = n.Node(1, uint64(i+1))
+		if err := ss[i].Start(nil); err != nil {
+			t.Fatalf("Start sender %d: %v", i, err)
+		}
+	}
+	for round := 0; round < rounds; round++ {
+		mu.Lock()
+		before := total
+		mu.Unlock()
+		gate := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < senders; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-gate
+				seq := uint64(round*senders + i)
+				if err := ss[i].Send(1, 9, []wire.Message{msg(uint64(i+1), 9, seq)}); err != nil {
+					t.Errorf("round %d sender %d: Send: %v", round, i, err)
+				}
+			}(i)
+		}
+		close(gate) // barrier: all 8 Send at once
+		wg.Wait()   // every Send returned nil ⇒ every batch delivered
+		mu.Lock()
+		if total != before+senders {
+			mu.Unlock()
+			t.Fatalf("round %d: all Sends returned nil but delivered %d, want %d (orphaned batch)", round, total-before, senders)
+		}
+		mu.Unlock()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for seq, c := range got {
+		if c != 1 {
+			t.Fatalf("seq %d delivered %d times, want exactly 1", seq, c)
+		}
+	}
+	if len(got) != senders*rounds {
+		t.Fatalf("distinct seqs %d, want %d", len(got), senders*rounds)
+	}
+}
+
+// TestMemReentrantNoRecursion kills the "remove re-entrancy guard" mutant:
+// a per-node depth counter cannot see recursion across nodes (T-19R P2-1 M1
+// survived because y's echo never re-entered y). Here the active-callback
+// counter spans ALL nodes: with the trampoline it never exceeds 1; with
+// recursive drain x.onMsg runs inside y.onMsg and it hits 2.
+func TestMemReentrantNoRecursion(t *testing.T) {
+	n := New()
+	x, y := n.Node(1, 1), n.Node(1, 2)
+	var active, maxActive int
+	var events []string
+	enter := func() {
+		active++
+		if active > maxActive {
+			maxActive = active
+		}
+	}
+	if err := y.Start(func(msgs []wire.Message) {
+		enter()
+		defer func() { active-- }()
+		for _, m := range msgs {
+			events = append(events, fmt.Sprintf("y%d", m.LogIndex))
+			if err := y.Send(1, 1, []wire.Message{msg(2, 1, m.LogIndex+100)}); err != nil {
+				t.Errorf("re-entrant Send: %v", err)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("Start y: %v", err)
+	}
+	if err := x.Start(func(msgs []wire.Message) {
+		enter()
+		defer func() { active-- }()
+		for _, m := range msgs {
+			events = append(events, fmt.Sprintf("x%d", m.LogIndex))
+		}
+	}); err != nil {
+		t.Fatalf("Start x: %v", err)
+	}
+	for seq := uint64(0); seq < 3; seq++ {
+		if err := x.Send(1, 2, []wire.Message{msg(1, 2, seq)}); err != nil {
+			t.Fatalf("Send %d: %v", seq, err)
+		}
+	}
+	if maxActive != 1 {
+		t.Fatalf("onMsg nested across nodes: max active %d, want 1 (trampoline must not recurse)", maxActive)
+	}
+	// each echo is delivered only after the echoing callback returned
+	want := []string{"y0", "x100", "y1", "x101", "y2", "x102"}
+	if len(events) != len(want) {
+		t.Fatalf("events %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("event %d = %s, want %s (full: %v)", i, events[i], want[i], events)
+		}
+	}
+}
+
+// TestMemStopClearsInbox pins the FIRST line of defense (T-19R P3-1): Stop
+// must remove the stopped node's pending inbox entries from the network
+// queue itself, not rely on the drain-side stopped check. White-box: the
+// queue is inspected inside the re-entrant callback, right after c.Stop(),
+// while c's batches are still queued.
+func TestMemStopClearsInbox(t *testing.T) {
+	n := New()
+	a, b, c, d := n.Node(1, 1), n.Node(1, 2), n.Node(1, 3), n.Node(1, 4)
+	var gotC, gotD []uint64
+	if err := c.Start(func(msgs []wire.Message) {
+		for _, m := range msgs {
+			gotC = append(gotC, m.LogIndex)
+		}
+	}); err != nil {
+		t.Fatalf("Start c: %v", err)
+	}
+	if err := d.Start(func(msgs []wire.Message) {
+		for _, m := range msgs {
+			gotD = append(gotD, m.LogIndex)
+		}
+	}); err != nil {
+		t.Fatalf("Start d: %v", err)
+	}
+	if err := b.Start(func(msgs []wire.Message) {
+		// re-entrant backlog: c has two queued batches, d one
+		if err := b.Send(1, 3, []wire.Message{msg(2, 3, 1)}); err != nil {
+			t.Errorf("Send c1: %v", err)
+		}
+		if err := b.Send(1, 3, []wire.Message{msg(2, 3, 2)}); err != nil {
+			t.Errorf("Send c2: %v", err)
+		}
+		if err := b.Send(1, 4, []wire.Message{msg(2, 4, 3)}); err != nil {
+			t.Errorf("Send d: %v", err)
+		}
+		c.Stop() // c's inbox is still queued in the outer drain
+		n.mu.Lock()
+		for _, dv := range n.queue {
+			if dv.target == c {
+				n.mu.Unlock()
+				t.Fatalf("Stop left a pending delivery for the stopped node in the queue")
+			}
+		}
+		n.mu.Unlock()
+	}); err != nil {
+		t.Fatalf("Start b: %v", err)
+	}
+	if err := a.Start(nil); err != nil {
+		t.Fatalf("Start a: %v", err)
+	}
+	if err := a.Send(1, 2, []wire.Message{msg(1, 2, 0)}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if len(gotC) != 0 {
+		t.Fatalf("stopped node received %v, want nothing", gotC)
+	}
+	if len(gotD) != 1 || gotD[0] != 3 {
+		t.Fatalf("healthy node got %v, want [3]", gotD)
+	}
+	n.mu.Lock()
+	ql := len(n.queue)
+	n.mu.Unlock()
+	if ql != 0 {
+		t.Fatalf("queue not drained: %d entries left", ql)
 	}
 }
