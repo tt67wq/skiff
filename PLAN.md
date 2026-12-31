@@ -15,6 +15,7 @@ skiff 用 Go 重写**最小功能集合**的多 group Raft 共识库：
 ### 目标
 
 - 3/5 节点集群，容忍少数派故障，**不丢已提交的数据**
+- 选举带 **PreVote 预投票**：分区节点回归时不涨 term、不打断在任 leader
 - 一个进程（Host）跑多个 Raft group，各自独立选举与复制
 - 写：Propose / SyncPropose（带 session 幂等去重）
 - 读：ReadIndex 线性读、SyncRead（等 apply 完成）、StaleRead
@@ -91,7 +92,7 @@ type StateMachine interface {
 
 ### L2 消息与传输层 — `internal/wire` `internal/transport`（~800 行）
 
-- 职责：消息类型定义（Vote / AppendEntries / InstallSnapshot / 各类 Resp / 心跳）、手写编解码、
+- 职责：消息类型定义（PreVote / Vote / AppendEntries / InstallSnapshot / 各类 Resp / 心跳）、手写编解码、
   TCP 监听与拨号、连接复用与重连、发送队列、失败回调。
 - 接口：
   ```go
@@ -107,8 +108,8 @@ type StateMachine interface {
 
 ### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
 
-- 职责：term / votedFor / 角色、日志内存索引、复制进度 tracker、选举与心跳、日志匹配与提交规则
-  （**只提交当前 term**）、快照触发判定、单步成员变更、ReadIndex 状态。
+- 职责：term / votedFor / 角色、**PreVote 预投票**、日志内存索引、复制进度 tracker、选举与心跳、
+  日志匹配与提交规则（**只提交当前 term**）、快照触发判定、单步成员变更、ReadIndex 状态。
 - 关键设计：**纯函数式状态机**，不碰 IO、不碰时钟、不起 goroutine：
   ```go
   type State struct{ ... }
@@ -119,7 +120,8 @@ type StateMachine interface {
   `Effect` 是「意图」：`Send(to,msg)` / `Persist(entries, hardState)` / `TruncateAfter(i)` /
   `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)`。真正的 IO 由 L4 执行。
 - DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
-  不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）。
+  不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）；
+  **PreVote 用例**：落后节点（term 落后、日志落后）发起预投票被拒，term 不涨、leader 不被打断。
 
 ### L4 驱动层 — `internal/group`（~1200 行）
 
@@ -165,6 +167,7 @@ type StateMachine interface {
 | D11 | 传输 | TCP，长度前缀帧，消息打包 | 首版不做 TLS |
 | D12 | 不做 VFS | 可替换边界放 L1 的 store 接口；`os` 调用只允许出现在 `internal/fileutil` | 换文件系统不是真需求；故障注入走 store 层，内存盘用 `memstore` |
 | D13 | 不做时钟抽象 | tick 通道构造时注入（生产传 `time.Ticker.C`） | 测试直接喂 chan，不需要接口 |
+| D14 | 选举 | 带 PreVote 预投票（论文 §9.6） | 分区节点回归时不涨 term、不打断在任 leader；代价是 2 种消息 + 约 100 行 |
 
 ## 5. 磁盘布局
 
@@ -185,7 +188,7 @@ type StateMachine interface {
 | P0 | L0 | 编解码 / 帧 / 原子写单测通过 ✅ 2026-12-30 | 0.5 周 |
 | P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 ✅ 2026-12-30 | 1 周 |
 | P2 | L2 | TCP 传输回环、重连、丢包注入通过 | 1 周 |
-| P3 | L3 | **内存 3 节点集群**选主 + 复制跑通，不变量全过 | 1.5 周 |
+| P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
 | P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
@@ -257,3 +260,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-30 v6：L1 细节落盘 `docs/L1.md`；Append/Sync 拆分；磁盘布局每节点一目录
 - 2026-12-30 v7：L1 已实现（storage/wal/snapshot/meta/memstore），P1 完成
 - 2026-12-30 v8：**瘦身**：L0/L1 详情移出 §3 只留一行、§8 测试策略压成一段；新增 §7 已完成记录；补 D13（不做时钟抽象）；风险表加「自写 WAL」
+- 2026-12-30 v9：PreVote 纳入第一期（D14）：L2 加两种消息，L3 加预投票
