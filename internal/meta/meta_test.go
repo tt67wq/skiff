@@ -1,10 +1,12 @@
 package meta
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/tt67wq/skiff/internal/codec"
 	"github.com/tt67wq/skiff/internal/storage"
 )
 
@@ -95,5 +97,35 @@ func TestLoadCorrupt(t *testing.T) {
 	}
 	if _, _, err := s.Load(); err == nil {
 		t.Fatal("Load succeeded on a corrupt file")
+	} else if !errors.Is(err, codec.ErrCorrupt) && !errors.Is(err, storage.ErrCorrupt) {
+		t.Fatalf("Load err = %v, want a corrupt-data error", err)
+	}
+}
+
+// TestMetaLoadTrailingGarbage pins the n != len(buf) branch of Load (ISSUE-14):
+// a valid frame followed by extra bytes must be rejected as storage.ErrCorrupt.
+func TestMetaLoadTrailingGarbage(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(storage.HardState{Term: 1, Vote: 1, Commit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, fileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, 0xAB, 0xCD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, ok, err := s.Load()
+	if ok {
+		t.Fatal("Load reported ok on a file with trailing garbage")
+	}
+	if !errors.Is(err, storage.ErrCorrupt) {
+		t.Fatalf("Load err = %v, want storage.ErrCorrupt", err)
 	}
 }

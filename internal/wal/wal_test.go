@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -18,11 +19,36 @@ func mkEntries(from uint64, n int, term uint64) []storage.Entry {
 		out = append(out, storage.Entry{
 			Index: idx,
 			Term:  term,
-			Type:  storage.EntryNormal,
-			Data:  []byte(fmt.Sprintf("entry-%d", idx)),
+			Type:  entryTypeFor(idx),
+			Data:  entryDataFor(idx),
 		})
 	}
 	return out
+}
+
+// entryTypeFor varies the entry type deterministically by index so every
+// EntryType value round-trips through the log (ISSUE-10). Deterministic (not
+// rng-driven) because other tests re-derive expected data from the index.
+func entryTypeFor(idx uint64) storage.EntryType {
+	return storage.EntryType(idx % 3)
+}
+
+// entryDataFor varies payload shape by index: empty, binary (all byte values
+// including zeros and 0xff), and plain text (ISSUE-10).
+func entryDataFor(idx uint64) []byte {
+	switch idx % 3 {
+	case 0:
+		return nil // zero-length payload
+	case 1:
+		n := int(idx%17) + 1
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(idx + uint64(i)*31)
+		}
+		return b
+	default:
+		return []byte(fmt.Sprintf("entry-%d", idx))
+	}
 }
 
 func open(t *testing.T, dir string, segSize int64) *Log {
@@ -86,8 +112,8 @@ func TestAppendRead(t *testing.T) {
 		if e.Index != uint64(i+1) || e.Term != 1 {
 			t.Fatalf("entry %d = %+v", i, e)
 		}
-		if string(e.Data) != fmt.Sprintf("entry-%d", i+1) {
-			t.Fatalf("entry %d data = %q", i, e.Data)
+		if e.Type != entryTypeFor(uint64(i+1)) || !bytes.Equal(e.Data, entryDataFor(uint64(i+1))) {
+			t.Fatalf("entry %d type/data = %v %q", i, e.Type, e.Data)
 		}
 	}
 	// Sub-ranges.
@@ -516,6 +542,43 @@ func TestShortHeaderIsReset(t *testing.T) {
 	}
 }
 
+// TestLargeLogReopen fulfills the DoD "write 100k entries, close, reopen,
+// read everything back" case (ISSUE-11: the DoD had no matching test).
+func TestLargeLogReopen(t *testing.T) {
+	if testing.Short() {
+		t.Skip("100k-entry round trip skipped in -short mode")
+	}
+	dir := t.TempDir()
+	l := open(t, dir, 0)
+	const total = 100000
+	for from := uint64(1); from <= total; from += 1000 {
+		mustAppend(t, l, mkEntries(from, 1000, 1+from/10000))
+	}
+	if err := l.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	l = open(t, dir, 0)
+	defer l.Close()
+	if last, _, ok := l.Last(); !ok || last != total {
+		t.Fatalf("Last = %d, %v; want %d", last, ok, total)
+	}
+	es, err := l.Read(1, total)
+	if err != nil || len(es) != total {
+		t.Fatalf("Read = %d entries, %v", len(es), err)
+	}
+	for i, e := range es {
+		idx := uint64(i + 1)
+		if e.Index != idx || e.Term != 1+((idx-1)/1000)/10 ||
+			e.Type != entryTypeFor(idx) || !bytes.Equal(e.Data, entryDataFor(idx)) {
+			t.Fatalf("entry %d mismatch: %+v", i, e)
+		}
+	}
+}
+
 // TestModel runs a random operation sequence against an in-memory model.
 func TestModel(t *testing.T) {
 	for seed := int64(0); seed < 20; seed++ {
@@ -531,6 +594,11 @@ type modelLog struct {
 	last    uint64
 	lastT   uint64
 	hasPos  bool
+
+	// Position marker semantics mirrored from wal.Reset (ISSUE-11).
+	posIndex     uint64
+	posTerm      uint64
+	hasPosMarker bool
 }
 
 func newModel() *modelLog {
@@ -549,22 +617,51 @@ func (m *modelLog) append(es []storage.Entry) {
 	m.hasPos = true
 }
 
-func (m *modelLog) truncateAfter(last uint64) {
+// reset mirrors wal.resetTo: everything is dropped, the position becomes the
+// snapshot point. A (0,0) reset keeps the fresh-empty Term semantics.
+func (m *modelLog) reset(index, term uint64) {
+	m.entries = make(map[uint64]storage.Entry)
+	m.first = index + 1
+	m.last = index
+	m.lastT = term
+	m.hasPos = true
+	m.posIndex = index
+	m.posTerm = term
+	m.hasPosMarker = index > 0
+}
+
+// truncateAfter mirrors wal.TruncateAfter, including the expected error for a
+// boundary below the compaction frontier and the snapshot-point special case.
+func (m *modelLog) truncateAfter(last uint64) error {
 	if !m.hasPos || last >= m.last {
-		return
+		return nil
 	}
-	var term uint64
-	if last > 0 {
-		term = m.entries[last].Term
+	if last > 0 && last < m.first {
+		if !(m.hasPosMarker && last == m.posIndex) {
+			return storage.ErrCompacted
+		}
 	}
+	if last == 0 {
+		m.reset(0, 0)
+		return nil
+	}
+	if m.hasPosMarker && last == m.posIndex {
+		// The snapshot-point fast path resolves the term via Term() BEFORE
+		// taking the reset branch, exactly like the implementation.
+		term, err := m.term(last)
+		if err != nil {
+			return err
+		}
+		m.reset(last, term)
+		return nil
+	}
+	term := m.entries[last].Term
 	for i := last + 1; i <= m.last; i++ {
 		delete(m.entries, i)
 	}
 	m.last = last
 	m.lastT = term
-	if last == 0 {
-		m.first = 1
-	}
+	return nil
 }
 
 func (m *modelLog) compactBefore(b uint64) {
@@ -579,6 +676,26 @@ func (m *modelLog) compactBefore(b uint64) {
 	m.first = b
 }
 
+func (m *modelLog) term(index uint64) (uint64, error) {
+	if !m.hasPos || index > m.last {
+		return 0, storage.ErrNotFound
+	}
+	if m.hasPosMarker && index == m.posIndex {
+		return m.posTerm, nil
+	}
+	if index == m.last {
+		return m.lastT, nil
+	}
+	if index < m.first {
+		return 0, storage.ErrCompacted
+	}
+	e, ok := m.entries[index]
+	if !ok {
+		return 0, storage.ErrNotFound
+	}
+	return e.Term, nil
+}
+
 func (m *modelLog) read(from, to uint64) ([]storage.Entry, error) {
 	if !m.hasPos || from > m.last || from > to {
 		return nil, nil
@@ -591,9 +708,31 @@ func (m *modelLog) read(from, to uint64) ([]storage.Entry, error) {
 	}
 	var out []storage.Entry
 	for i := from; i <= to; i++ {
+		if m.hasPos && i == m.posIndex {
+			// The marker index is not an entry, including the (0,0) marker
+			// (matches the implementation: Read never decodes position
+			// records, and CompactBefore can clamp the frontier down onto
+			// a marker-only log).
+			continue
+		}
 		out = append(out, m.entries[i])
 	}
 	return out, nil
+}
+
+// checkErr requires the exact expected error identity, not just "some error"
+// (ISSUE-14).
+func checkErr(t *testing.T, step int, op string, err, want error) {
+	t.Helper()
+	if want == nil {
+		if err != nil {
+			t.Fatalf("step %d %s: unexpected error %v", step, op, err)
+		}
+		return
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("step %d %s: err = %v, want %v", step, op, err, want)
+	}
 }
 
 func runModel(t *testing.T, seed int64) {
@@ -604,8 +743,8 @@ func runModel(t *testing.T, seed int64) {
 	m := newModel()
 
 	for step := 0; step < 300; step++ {
-		switch rng.Intn(6) {
-		case 0, 1, 2: // append
+		switch rng.Intn(10) {
+		case 0, 1, 2, 3: // append
 			n := rng.Intn(5) + 1
 			var from uint64
 			if _, _, ok := l.Last(); ok {
@@ -618,45 +757,109 @@ func runModel(t *testing.T, seed int64) {
 				t.Fatalf("step %d Append: %v", step, err)
 			}
 			m.append(es)
-		case 3: // truncate
+		case 4: // truncate, including below-frontier and snapshot-point picks
 			if !m.hasPos {
 				continue
 			}
-			last := rng.Uint64() % (m.last + 1)
-			if last > 0 && last < m.first {
-				continue // would be rejected as compacted
+			var last uint64
+			switch rng.Intn(4) {
+			case 0:
+				last = rng.Uint64() % (m.last + 1)
+			case 1: // below the compaction frontier: expect ErrCompacted
+				last = rng.Uint64() % m.first
+			case 2: // exactly the snapshot point when a marker exists
+				if m.hasPosMarker {
+					last = m.posIndex
+				} else {
+					last = rng.Uint64() % (m.last + 1)
+				}
+			default: // beyond last: no-op
+				last = m.last + uint64(rng.Intn(5))
 			}
-			if err := l.TruncateAfter(last); err != nil {
-				t.Fatalf("step %d TruncateAfter(%d): %v", step, last, err)
-			}
-			m.truncateAfter(last)
-		case 4: // compact
+			want := m.truncateAfter(last)
+			err := l.TruncateAfter(last)
+			checkErr(t, step, fmt.Sprintf("TruncateAfter(%d)", last), err, want)
+		case 5: // compact, including boundary > last (clamped) and no-ops
 			if !m.hasPos {
 				continue
 			}
-			b := rng.Uint64() % (m.last + 1)
+			var b uint64
+			switch rng.Intn(4) {
+			case 0:
+				b = rng.Uint64() % (m.last + 1)
+			case 1: // beyond last: the implementation clamps to last
+				b = m.last + 1 + uint64(rng.Intn(50))
+			case 2: // exactly last: keep only the final entry
+				b = m.last
+			default: // at or below first: no-op
+				b = rng.Uint64() % (m.first + 1)
+			}
 			if err := l.CompactBefore(b); err != nil {
 				t.Fatalf("step %d CompactBefore(%d): %v", step, b, err)
 			}
 			m.compactBefore(b)
-		case 5: // read and compare
+		case 6: // read and compare, sometimes from > to
 			from := rng.Uint64() % (m.last + 2)
 			to := from + uint64(rng.Intn(20))
+			if from > 0 && rng.Intn(4) == 0 {
+				to = from - 1 // from > to must return empty, no error
+			}
 			got, err := l.Read(from, to)
 			want, werr := m.read(from, to)
-			if (err != nil) != (werr != nil) {
-				t.Fatalf("step %d Read(%d,%d) err = %v, want %v", step, from, to, err, werr)
-			}
-			if err != nil {
+			checkErr(t, step, fmt.Sprintf("Read(%d,%d)", from, to), err, werr)
+			if werr != nil {
 				continue
 			}
 			if len(got) != len(want) {
 				t.Fatalf("step %d Read(%d,%d) = %d entries, want %d", step, from, to, len(got), len(want))
 			}
 			for i := range got {
-				if got[i].Index != want[i].Index || got[i].Term != want[i].Term {
+				if got[i].Index != want[i].Index || got[i].Term != want[i].Term ||
+					got[i].Type != want[i].Type || !bytes.Equal(got[i].Data, want[i].Data) {
 					t.Fatalf("step %d entry %d = %+v, want %+v", step, i, got[i], want[i])
 				}
+			}
+		case 7: // term comparison across the whole index space
+			var idx uint64
+			switch rng.Intn(5) {
+			case 0:
+				idx = rng.Uint64() % (m.last + 2) // includes last+1: ErrNotFound
+			case 1:
+				idx = m.posIndex
+			case 2:
+				if m.first > 0 {
+					idx = m.first - 1
+				}
+			case 3:
+				idx = m.last
+			default:
+				if m.first <= m.last {
+					idx = m.first + rng.Uint64()%(m.last-m.first+1)
+				} else {
+					idx = m.last // marker-only log: no live entries
+				}
+			}
+			got, err := l.Term(idx)
+			want, werr := m.term(idx)
+			checkErr(t, step, fmt.Sprintf("Term(%d)", idx), err, werr)
+			if werr == nil && got != want {
+				t.Fatalf("step %d Term(%d) = %d, want %d", step, idx, got, want)
+			}
+		case 8: // reset to a snapshot point (ahead of or below last)
+			var idx uint64
+			if rng.Intn(2) == 0 {
+				idx = m.last + 1 + uint64(rng.Intn(100))
+			} else {
+				idx = rng.Uint64() % (m.last + 1)
+			}
+			term := uint64(step + 1)
+			if err := l.Reset(idx, term); err != nil {
+				t.Fatalf("step %d Reset(%d,%d): %v", step, idx, term, err)
+			}
+			m.reset(idx, term)
+		default: // sync must succeed on a healthy log
+			if err := l.Sync(); err != nil {
+				t.Fatalf("step %d Sync: %v", step, err)
 			}
 		}
 		// Occasionally reopen to check persistence.
