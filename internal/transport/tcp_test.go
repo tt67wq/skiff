@@ -77,13 +77,15 @@ func (c *collector) wait(t *testing.T, n int, within time.Duration) []wire.Messa
 	}
 }
 
-// fastSend asserts Send returns within 1ms and reports the error.
+// fastSend asserts Send returns within 20ms and reports the error.
+// 20ms 只为抓真阻塞实现（阻塞入队会无限等或等到 Stop），不为测调度延迟；
+// 1ms 在 -race + 高负载下试过 3.97ms 误伤（ISSUE-43）。
 func fastSend(t *testing.T, tr *TCP, cluster, to uint64, msgs []wire.Message) error {
 	t.Helper()
 	start := time.Now()
 	err := tr.Send(cluster, to, msgs)
-	if d := time.Since(start); d > time.Millisecond {
-		t.Fatalf("Send blocked for %v (>1ms)", d)
+	if d := time.Since(start); d > 20*time.Millisecond {
+		t.Fatalf("Send blocked for %v (>20ms)", d)
 	}
 	return err
 }
@@ -400,7 +402,9 @@ func TestTCPQueueFull(t *testing.T) {
 	if err := enqueue(q, msg); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("enqueue into full queue = %v, want ErrQueueFull", err)
 	}
-	if d := time.Since(start); d > time.Millisecond {
+	// 20ms 只为抓真阻塞实现（阻塞入队会无限等或等到 Stop），不为测调度延迟；
+	// 1ms 在 -race + 高负载下试过 3.97ms 误伤（ISSUE-43）。
+	if d := time.Since(start); d > 20*time.Millisecond {
 		t.Fatalf("enqueue on full queue blocked %v", d)
 	}
 	if len(q) != 1 {
