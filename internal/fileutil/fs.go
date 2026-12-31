@@ -40,14 +40,20 @@ func Exists(path string) (bool, error) {
 }
 
 // MkdirAll creates dir and any missing parents. The parent of every directory
-// it creates is fsynced so the new entry is durable.
+// it creates is fsynced so the new entry is durable. A path that exists but
+// is not a directory is an error (ISSUE-34-2); Exists itself keeps pure
+// existence semantics. Note: an already-existing directory is accepted
+// without re-fsyncing its parent (see docs/L0.md §2.3).
 func MkdirAll(dir string) error {
-	ok, err := Exists(dir)
-	if err != nil {
-		return err
-	}
-	if ok {
+	fi, err := os.Stat(dir)
+	if err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("fileutil: %s exists and is not a directory", dir)
+		}
 		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	parent := filepath.Dir(dir)
 	if parent == dir {
