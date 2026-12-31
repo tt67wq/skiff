@@ -244,6 +244,51 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - [ ] 是否需要 TLS / 多数据中心
 - [ ] P3 之前是否引入「状态机 + 校验」的可视化/调试工具
 
+### 11.1 L3 待决（2026-12-31 记，等拍板后才开始 L3）
+
+来源：L3 设计草案 `hold/l3-draft`（`c2ab9ad`，482 行，未进 main）§9 + T-16R 评审（`5225933`，`reviews/T-16-review.md`）。草案文件：`git show hold/l3-draft:docs/L3.md`。「倾向」= 文档建议，未拍板前按待确认处理。
+
+**A. 草案待确认（C1–C5）**
+
+| 编号 | 问题 | 倾向 | 阻塞 |
+|---|---|---|---|
+| C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | 复用 `Hint` 字段装请求 ctx（ReadIndexResp 方向空闲）；心跳轮次不加字段，靠同 term 论证。备选：12 种消息全体加 `Context uint64`（改 L2 编码） | §1.4 / §3.5 定稿与 L5 对接 |
+| C2 | AddNode 要不要要求新节点先追平 | leader 拒绝未追平的 Add（`match >= lastIndex - CatchUpEntries` 才接受，客户端重试）；备选 learner 中间态（超 scope） | §3.7 Add 路径与成员变更用例 |
+| C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
+| C4 | D5「不碰 IO」字面界定 | 修订为「无副作用 / 无时钟 / 无 goroutine，允许只读查询」（LogView 走只读 wal）；备选严格无 IO → L4 预灌结果 | §2.2 边界成立性（不认可则 §3.3/§3.2 改形态） |
+| C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | 增补 `EffectReset` | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
+
+**B. 评审新增待确认（CR-1..CR-5）**
+
+| 编号 | 问题 | 倾向 |
+|---|---|---|
+| CR-1 | 选举随机化 Seed 来源；全集群同值时 `Seed^id` 首输出可能相关 | 每节点独立 Seed（hash(clusterID, nodeID, 启动盐)），文档写死「不得全集群同值」 |
+| CR-2 | `Tick(now)` 的 now 单位/起点/跳变；ElectionTick 与 HeartbeatTick 是否同单位 | 同一 tick 计数、起点 0、允许跳变 |
+| CR-3 | StaleRead 走不走 L3 | 不走，L4 直接读本地 appliedIndex |
+| CR-4 | 同一次返回里多个 `Persist` 的合并规则（L4 要攒批 fsync） | 约定一次返回至多一个 `Persist`，写进 §1.3 次序约定 |
+| CR-5 | `ClusterID` 谁填（L3 State 无 clusterID 字段） | L4 发送前统一填，写进 EffectSend 注释 |
+
+**C. 4 条 P2（照草案原文写码会写错，派实现前先出修订稿）**
+
+| 编号 | 问题 | 修法 |
+|---|---|---|
+| P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | 记 readStatus 时打单调水位（广播序号 / 发心跳的 tick），只计水位之后到达的 resp |
+| P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | 统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式，I5 补断言 |
+| P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | 写明：follower 收心跳重设 electionDeadline；leader 收 resp 置 recentActive、每 ElectionTick 清窗；或首版删掉 |
+| P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | Effect 加 `Snapshot *wire.Snapshot`（或 Reset 必填 Meta+Data），注释写死 L4 执行序 |
+
+**D. 还挂着的老 ISSUE（open，动前不改）**
+
+| ISSUE | 内容 | 严重度 |
+|---|---|---|
+| 3 | Append 批内失败留下部分写入，失败语义未定义（L1） | medium |
+| 4 | D12「os 只允许在 fileutil」与实现不符（L1） | medium |
+| 5 | `storage.ErrCorrupt` 从未被返回（L1） | medium |
+| 21 | `CompactBefore` 把 boundary 钳到 lastIndex（L1） | medium |
+| 37 | L0 API 表达力缺口（low） | low |
+
+**E. 拍板后的建议顺序**：① 定 A/B → 草案修订版（收 P2-1..4 + C/CR 结论）落进 main 并评审 → ② L3 实现 TDD 红→绿（纯函数 `State`/`Effect` + 内存 3 节点选主/复制 + 不变量）→ ③ D 的 5 条老 ISSUE 是否在 L3 前清掉。
+
 ## 12. 变更记录
 
 - 2026-12-30 v0–v2：初稿、改为自下而上分层 L0–L7、展开 L0 明细
@@ -257,3 +302,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-30 v10：L2 细节落盘 `docs/L2.md`（12 种消息、PreVote 两种、MemTransport/FaultTransport）
 - 2026-12-31 v11：评审报告不入库（`reviews/` 从 main 清理，只留 worker 分支）；`issues/ISSUE-1..38` 承接 L0/L1 评审发现
 - 2026-12-31 v12：L2 完成（wire + transport TCP + mem + fault；T-18..T-24）；L3 设计草案（`hold/l3-draft`，482 行）待 C1..C5/CR-1..5 拍板后落盘
+- 2026-12-31 v13：§11.1 记录 L3 待决清单（C1–C5、CR-1..5、P2-1..4、老 ISSUE 3/4/5/21/37），拍板后才开始 L3
