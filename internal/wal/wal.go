@@ -89,8 +89,11 @@ type Log struct {
 
 	// broken is set when an operation fails after its on-disk state changed
 	// in a way the in-memory index cannot track (e.g. the segment rename in
-	// prependPosition succeeded but rebinding the file handle failed). All
-	// public operations then fail; the caller must Close and reopen.
+	// prependPosition succeeded but rebinding the file handle failed, or a
+	// reset segment deletion failed mid-loop). All mutating operations and
+	// reads then fail; FirstIndex/Last return zero values (the in-memory
+	// position is untrustworthy). Close stays usable; the caller must Close
+	// and reopen.
 	broken error
 }
 
@@ -288,9 +291,24 @@ func (l *Log) rebuild() {
 	l.lastTerm = 0
 	l.hasPosition = false
 	entriesSeen := false
-	for _, seg := range l.segments {
+	for si, seg := range l.segments {
 		for _, r := range seg.records {
 			if r.kind == kindPosition {
+				// A position marker supersedes EVERY earlier segment
+				// (ISSUE-27). resetTo writes the new marker segment before
+				// deleting the old ones, so a crash can leave stale segments
+				// in front of the marker; their records must not shadow
+				// appends made after the reopen. Drop them from the index
+				// (physical deletion is deferred to the next CompactBefore
+				// or reset; a zeroed lastIndex makes segment search skip
+				// them). Everything <= posIndex is compacted by definition,
+				// so no readable history is lost.
+				for _, prev := range l.segments[:si] {
+					prev.records = nil
+					prev.firstIndex = 0
+					prev.lastIndex = 0
+					prev.lastTerm = 0
+				}
 				l.lastIndex = r.lastIndex
 				l.lastTerm = r.term
 				l.hasPosition = true
@@ -316,7 +334,9 @@ func (l *Log) rebuild() {
 
 func (l *Log) closeFiles() {
 	for _, seg := range l.segments {
-		_ = seg.f.Close()
+		if seg.f != nil {
+			_ = seg.f.Close()
+		}
 	}
 }
 
@@ -901,12 +921,19 @@ func (l *Log) resetTo(index, term uint64) error {
 	if err := seg.f.Sync(); err != nil {
 		return err
 	}
-	// The marker is durable; drop the old segments now.
+	// The marker is durable; drop the old segments now. A missing file is
+	// fine (idempotent retry, ISSUE-28). Any other deletion failure leaves
+	// memory and disk split with no safe way to continue: poison the Log
+	// (same policy as the prependPosition rebind failure). After Close and
+	// reopen the marker supersedes the leftover segments (ISSUE-27), so the
+	// recovered state is exactly the new marker.
 	old := l.segments[:len(l.segments)-1]
 	for _, o := range old {
 		_ = o.f.Close()
-		if err := os.Remove(o.path); err != nil {
-			return err
+		o.f = nil // already closed; Close must not double-close on the broken path
+		if err := os.Remove(o.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			l.broken = fmt.Errorf("wal: reset segment cleanup failed, reopen required: %w", err)
+			return l.broken
 		}
 	}
 	l.segments = l.segments[len(l.segments)-1:]
@@ -935,11 +962,23 @@ func (l *Log) resetTo(index, term uint64) error {
 	return nil
 }
 
-// FirstIndex implements storage.LogStore.
-func (l *Log) FirstIndex() uint64 { return l.firstIndex }
+// FirstIndex implements storage.LogStore. It returns 0 when the Log is
+// broken: the in-memory position no longer matches the disk and must not be
+// trusted (ISSUE-29). Reopen to obtain a valid value.
+func (l *Log) FirstIndex() uint64 {
+	if l.broken != nil {
+		return 0
+	}
+	return l.firstIndex
+}
 
-// Last implements storage.LogStore.
+// Last implements storage.LogStore. It returns (0, 0, false) when the Log is
+// broken: the in-memory position no longer matches the disk and must not be
+// trusted (ISSUE-29). Reopen to obtain a valid value.
 func (l *Log) Last() (uint64, uint64, bool) {
+	if l.broken != nil {
+		return 0, 0, false
+	}
 	return l.lastIndex, l.lastTerm, l.hasPosition
 }
 
@@ -947,6 +986,9 @@ func (l *Log) Last() (uint64, uint64, bool) {
 func (l *Log) Close() error {
 	var err error
 	for _, seg := range l.segments {
+		if seg.f == nil {
+			continue // closed earlier by a failed reset cleanup
+		}
 		if cerr := seg.f.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
