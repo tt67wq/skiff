@@ -21,6 +21,10 @@ import (
 	"github.com/tt67wq/skiff/internal/storage"
 )
 
+// FormatVersion is the on-disk layout version of the snapshot meta frame.
+// Any incompatible layout change MUST bump it.
+const FormatVersion = 1
+
 // Store implements storage.SnapshotStore.
 type Store struct {
 	dir string

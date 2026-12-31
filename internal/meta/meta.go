@@ -13,6 +13,10 @@ import (
 	"github.com/tt67wq/skiff/internal/storage"
 )
 
+// FormatVersion is the on-disk layout version of the state file.
+// Any incompatible layout change MUST bump it.
+const FormatVersion = 1
+
 const fileName = "state"
 
 // Store implements storage.MetaStore.
