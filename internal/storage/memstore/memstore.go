@@ -111,7 +111,10 @@ func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
 	for i := from; i <= to; i++ {
 		e, ok := l.entries[i]
 		if !ok {
-			return nil, storage.ErrNotFound
+			// wal reads whole records and filters by index; an index with
+			// no entry (e.g. 0 at a (0,0) position marker) is simply absent,
+			// not ErrNotFound. Read never reports ErrNotFound in wal.
+			continue
 		}
 		e.Data = append([]byte(nil), e.Data...)
 		out = append(out, e)

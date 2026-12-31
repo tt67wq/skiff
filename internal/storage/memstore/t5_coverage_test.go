@@ -159,3 +159,28 @@ func TestMemMetaFailSaveHook(t *testing.T) {
 		t.Fatalf("Term = %d, want 2", hs.Term)
 	}
 }
+
+// TestMemLogReadSkipsAbsentIndex pins the wal Read behavior for an index
+// with no entry: after Reset(0,0)+CompactBefore(b) the position is (0,0)
+// with firstIndex 0; Read(0, n) returns empty, not ErrNotFound (wal Read
+// never reports ErrNotFound — it filters whole records by index).
+func TestMemLogReadSkipsAbsentIndex(t *testing.T) {
+	l := NewLog()
+	if err := l.Reset(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.CompactBefore(13); err != nil {
+		t.Fatal(err)
+	}
+	es, err := l.Read(0, 8)
+	if err != nil || len(es) != 0 {
+		t.Fatalf("Read(0,8) = %d entries, %v; want empty, nil", len(es), err)
+	}
+	if err := l.Append([]storage.Entry{{Index: 1, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	es, err = l.Read(1, 1)
+	if err != nil || len(es) != 1 {
+		t.Fatalf("Read(1,1) = %d, %v", len(es), err)
+	}
+}
