@@ -163,6 +163,10 @@ func (d *Node) Send(clusterID, to uint64, msgs []wire.Message) error {
 		n.mu.Unlock()
 		return transport.ErrUnreachable
 	}
+	// Partition(clusterID, a, b) cuts the pair WITHIN that cluster only.
+	// A cross-cluster Send (sender's clusterID != target clusterID) skips
+	// the check: the sender is not a member of the partitioned cluster, so
+	// the intra-cluster cut does not apply to it (T-19R P3-2, behavior kept).
 	if n.partitions[normPair(clusterID, d.key.nodeID, to)] && d.key.clusterID == clusterID {
 		n.mu.Unlock()
 		return nil
@@ -184,9 +188,15 @@ func (d *Node) Send(clusterID, to uint64, msgs []wire.Message) error {
 }
 
 // drain delivers queued batches in the caller's goroutine until empty.
-// The defer clears draining even if an onMsg panic propagates.
+// The empty-check and the draining=false clear happen in ONE lock section:
+// a concurrent Send that enqueues after we observed empty must see
+// draining==false and start its own drain, or its batch would be orphaned
+// (Send returned nil = delivered). The defer only covers the panic path.
 func (n *Network) drain() {
 	defer func() {
+		// Panic path only: onMsg panicked and propagates; clear the flag so
+		// the network stays usable. Normal exits clear it under the same
+		// lock as the empty-check below.
 		n.mu.Lock()
 		n.draining = false
 		n.mu.Unlock()
@@ -194,6 +204,7 @@ func (n *Network) drain() {
 	for {
 		n.mu.Lock()
 		if len(n.queue) == 0 {
+			n.draining = false
 			n.mu.Unlock()
 			return
 		}
