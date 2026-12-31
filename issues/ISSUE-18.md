@@ -25,3 +25,4 @@ T-1 探针 `TestProbePosMarkerCompactRestart`：重启前 `Term(100)=5 err=<nil>
 
 - [ ] CompactBefore 保留/迁移 position 标记（删段前把标记重写进新首段），或 rebuild 从快照元数据兜底
 - [ ] 补测试：上述序列 + 重启后 Term(posIndex) 仍可答
+- T-4R（F1）复核 T-4 修复：正常路径通过，但崩溃窗口复发（见 ISSUE-25）；T-4 期间 ISSUE-18 不关。

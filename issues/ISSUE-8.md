@@ -26,3 +26,4 @@
 
 - T-3 独立指出同一点（P2-6，P3-5 记 `os` 直调），建议以实现为准改文档。
 - T-1 P2-5 独立复现 `List` 跳过坏文件；T-1 P3-5 指出恢复截断未走 `fileutil.Truncate`。
+- T-4R（F5）再次指出 `docs/L1.md:203` 仍写 `fileutil.Truncate` 而实现用 `f.Truncate`（见 ISSUE-26）。
