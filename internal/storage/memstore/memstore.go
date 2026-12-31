@@ -24,6 +24,14 @@ type Log struct {
 	lastTerm    uint64
 	hasPosition bool
 
+	// Position marker written by Reset, mirroring the wal position record:
+	// Term(posIndex) keeps answering posTerm after appends, and
+	// TruncateAfter(posIndex) falls back to the snapshot point. A (0,0)
+	// marker carries no snapshot point (wal: hasPosMarker = index > 0).
+	posIndex     uint64
+	posTerm      uint64
+	hasPosMarker bool
+
 	// Fault hooks: fail the Nth call (1-based). Zero disables the hook.
 	FailAppendN int
 	FailSyncN   int
@@ -103,8 +111,12 @@ func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
 	for i := from; i <= to; i++ {
 		e, ok := l.entries[i]
 		if !ok {
-			return nil, storage.ErrNotFound
+			// wal reads whole records and filters by index; an index with
+			// no entry (e.g. 0 at a (0,0) position marker) is simply absent,
+			// not ErrNotFound. Read never reports ErrNotFound in wal.
+			continue
 		}
+		e.Data = append([]byte(nil), e.Data...)
 		out = append(out, e)
 	}
 	return out, nil
@@ -114,6 +126,9 @@ func (l *Log) Read(from, to uint64) ([]storage.Entry, error) {
 func (l *Log) Term(index uint64) (uint64, error) {
 	if !l.hasPosition || index > l.lastIndex {
 		return 0, storage.ErrNotFound
+	}
+	if l.hasPosMarker && index == l.posIndex {
+		return l.posTerm, nil
 	}
 	if index == l.lastIndex {
 		return l.lastTerm, nil
@@ -138,7 +153,9 @@ func (l *Log) TruncateAfter(last uint64) error {
 		return nil
 	}
 	if last > 0 && last < l.firstIndex {
-		return storage.ErrCompacted
+		if !(l.hasPosMarker && last == l.posIndex) {
+			return storage.ErrCompacted
+		}
 	}
 	var term uint64
 	if last > 0 {
@@ -148,6 +165,11 @@ func (l *Log) TruncateAfter(last uint64) error {
 		}
 		term = t
 	}
+	if l.hasPosMarker && last == l.posIndex {
+		// Falling back to the snapshot point drops every entry (wal resetTo).
+		l.Reset(last, term)
+		return nil
+	}
 	for i := last + 1; i <= l.lastIndex; i++ {
 		delete(l.entries, i)
 	}
@@ -156,6 +178,9 @@ func (l *Log) TruncateAfter(last uint64) error {
 	l.hasPosition = true
 	if last == 0 {
 		l.firstIndex = 1
+		l.posIndex = 0
+		l.posTerm = 0
+		l.hasPosMarker = false
 	}
 	return nil
 }
@@ -182,6 +207,9 @@ func (l *Log) Reset(index, term uint64) error {
 	l.lastIndex = index
 	l.lastTerm = term
 	l.hasPosition = true
+	l.posIndex = index
+	l.posTerm = term
+	l.hasPosMarker = index > 0
 	return nil
 }
 
@@ -241,7 +269,10 @@ func (s *Snapshot) Open() (storage.SnapshotMeta, io.ReadCloser, bool, error) {
 		return storage.SnapshotMeta{}, nil, false, nil
 	}
 	index := s.newest()
-	return s.metas[index], io.NopCloser(bytes.NewReader(s.data[index])), true, nil
+	m := s.metas[index]
+	m.Config = append([]byte(nil), m.Config...)
+	data := append([]byte(nil), s.data[index]...)
+	return m, io.NopCloser(bytes.NewReader(data)), true, nil
 }
 
 func (s *Snapshot) newest() uint64 {
@@ -258,6 +289,7 @@ func (s *Snapshot) newest() uint64 {
 func (s *Snapshot) List() ([]storage.SnapshotMeta, error) {
 	out := make([]storage.SnapshotMeta, 0, len(s.metas))
 	for _, m := range s.metas {
+		m.Config = append([]byte(nil), m.Config...)
 		out = append(out, m)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
