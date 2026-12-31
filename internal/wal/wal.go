@@ -416,16 +416,17 @@ func (l *Log) chunkSize(entries []storage.Entry) int {
 	if budget <= 0 {
 		budget = 1 << 20
 	}
-	for i := range entries {
-		// Header cost for a record of i+1 entries: record type (1 byte)
-		// plus the ACTUAL uvarint length of the count (ISSUE-22: assuming
-		// 1 byte let segments overshoot the target once count >= 128).
-		used := int64(1 + uvarintLen(uint64(i+1)))
-		for j := 0; j <= i; j++ {
-			e := entries[j]
-			used += int64(uvarintLen(e.Index) + uvarintLen(e.Term) +
-				uvarintLen(uint64(e.Type)) + uvarintLen(uint64(len(e.Data))) + len(e.Data))
-		}
+	// Incremental budget accounting (ISSUE-39): entrySum accumulates each
+	// entry's encoded size once, so the whole scan is O(n). The header cost
+	// for a record of i+1 entries is record type (1 byte) plus the ACTUAL
+	// uvarint length of the count (ISSUE-22: assuming 1 byte let segments
+	// overshoot the target once count >= 128); uvarintLen(i+1) is exact
+	// across the 128/16384 boundaries by construction.
+	var entrySum int64
+	for i, e := range entries {
+		entrySum += int64(uvarintLen(e.Index) + uvarintLen(e.Term) +
+			uvarintLen(uint64(e.Type)) + uvarintLen(uint64(len(e.Data))) + len(e.Data))
+		used := int64(1+uvarintLen(uint64(i+1))) + entrySum
 		if i > 0 && used > budget {
 			return i
 		}
