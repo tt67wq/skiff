@@ -212,21 +212,25 @@ func TestOversizedEntryRoundTrip(t *testing.T) {
 
 // TestFdNoLeakOnFailedOpen pins that a failing Open closes every segment
 // handle it opened (ISSUE-13): 300 failed Opens must not grow the fd table.
+// The corruption targets the SECOND of >=3 segments (ISSUE-38): Open must
+// fail with segment 1's handle already in l.segments, so the closeFiles()
+// cleanup loop actually iterates. Corrupting segment 1 (the old shape) fails
+// before any handle is tracked and never exercises that loop.
 func TestFdNoLeakOnFailedOpen(t *testing.T) {
 	dir := t.TempDir()
 	l := open(t, dir, 200)
-	mustAppend(t, l, mkEntries(1, 100, 1))
+	mustAppend(t, l, mkEntries(1, 200, 1))
 	if err := l.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if len(l.segments) < 2 {
-		t.Fatalf("want several segments, got %d", len(l.segments))
+	if len(l.segments) < 3 {
+		t.Fatalf("want at least 3 segments, got %d", len(l.segments))
 	}
 	l.Close()
 
-	// Corrupt the first (non-last) segment so Open always fails after it has
-	// already opened at least one file.
-	p := filepath.Join(dir, "000001.seg")
+	// Corrupt the middle (second, non-last) segment: Open opens segment 1
+	// successfully, then fails on segment 2 with one live handle to close.
+	p := filepath.Join(dir, "000002.seg")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
