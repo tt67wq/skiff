@@ -23,3 +23,4 @@ Reset 用于 InstallSnapshot 之后；上层若信任 `Last()` 会从 index 1 �
 
 - [ ] 调整 Reset 的写入/删除顺序（先写新段 fsync，再删旧段）
 - T-4R（`reviews/T-4-review.md` @ `4dd7d88`，F2）指出：T-4 的 `TruncateAfter(posIndex)` 新路径走 `resetTo`，把同一「先删后写」窗口带到了更常走的 follower 回退路径；修 ISSUE-20 时一并覆盖 `resetTo`。
+- T-4b 修了「不回到 fresh-empty」（红测试 + 探针 C/D 通过），但先写后删引入的中间态有跨段重叠问题 → 拆出 ISSUE-27（P1，open）。

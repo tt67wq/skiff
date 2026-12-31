@@ -1,6 +1,6 @@
 # ISSUE-25 — CompactBefore 的 position 标记迁移先删后写，崩溃窗口丢快照点
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-4R（`reviews/T-4-review.md` @ `4dd7d88`），被审 `skiff-fx1` @ `61f3400`
 - **发现时间**: 2026-12-31T12:55:00Z
 - **来源**: 评审（T-4 修复的评审 F1）
@@ -23,7 +23,8 @@
 
 ## 处置（修法方向，与 ISSUE-20 同构）
 
-- [ ] 先写迁移后的新首段（tmp + fsync + rename + SyncDir）确认标记持久化，再删旧段
-- [ ] 或把标记写进独立 marker 文件/新段，而不是改写现有首段
-- [ ] 红测试：`TestCompactBeforeMarkerMigrationCrashKeepsMarker`
-- [ ] docs/L1.md §3.4 的崩溃一致性表述随修复改写（当前把话说得比实现强，见 ISSUE-26）
+- [x] 先写迁移后的新首段（tmp + fsync + rename + SyncDir）确认标记持久化，再删旧段
+- [x] 或把标记写进独立 marker 文件/新段，而不是改写现有首段
+- [x] 红测试：`TestCompactBeforeMarkerMigrationCrashKeepsMarker`
+- [x] docs/L1.md §3.4 的崩溃一致性表述随修复改写（当前把话说得比实现强，见 ISSUE-26）
+- T-4bR（`reviews/T-4b-review.md` @ `6c3abb5`）复核：F1 **关闭**，先迁移后删段 + 迁移持久零删除镜像续写/再压缩全部正常。
