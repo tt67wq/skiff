@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -76,8 +77,10 @@ type TCP struct {
 	peers    map[peerKey]*outbound
 	conns    map[net.Conn]struct{} // all live conns, for Stop to close
 
-	stop chan struct{}
-	wg   sync.WaitGroup // every goroutine spawned by this transport
+	stop   chan struct{}
+	ctx    context.Context // canceled by Stop; makes in-flight dials abortable
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // every goroutine spawned by this transport
 }
 
 // New creates a TCP transport. It does not listen; listening happens in Start.
@@ -107,6 +110,7 @@ func New(addr string, resolve AddrFunc, opts Options) (*TCP, error) {
 	if opts.ReconnectMax < opts.ReconnectMin {
 		opts.ReconnectMax = opts.ReconnectMin
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TCP{
 		addr:    addr,
 		resolve: resolve,
@@ -114,6 +118,8 @@ func New(addr string, resolve AddrFunc, opts Options) (*TCP, error) {
 		peers:   make(map[peerKey]*outbound),
 		conns:   make(map[net.Conn]struct{}),
 		stop:    make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
 	}, nil
 }
 
@@ -212,6 +218,7 @@ func (t *TCP) Stop() {
 	}
 	t.stopped = true
 	close(t.stop)
+	t.cancel() // abort in-flight DialContext calls (P3-1: Stop must not wait DialTimeout)
 	if t.listener != nil {
 		t.listener.Close()
 		t.listener = nil
@@ -246,7 +253,21 @@ func (t *TCP) acceptLoop(ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return // listener closed by Stop (or fatal accept error)
+			// Only a closed listener ends the loop. Temporary errors
+			// (EMFILE / ECONNABORTED style) must not silently stop serving
+			// (T-18R P2-1): back off briefly, interruptible by Stop, retry.
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-t.stop:
+				return
+			default:
+			}
+			if !t.sleepBackoff(5 * time.Millisecond) {
+				return
+			}
+			continue
 		}
 		if !t.trackConn(conn) {
 			conn.Close()
@@ -336,7 +357,10 @@ func (t *TCP) writeLoop(p *outbound) {
 			addr, err := t.resolve(p.key.clusterID, p.key.nodeID)
 			var c net.Conn
 			if err == nil {
-				c, err = net.DialTimeout("tcp", addr, t.opts.DialTimeout)
+				// DialContext with the Stop-cancelable ctx: Stop aborts an
+				// in-flight dial immediately instead of waiting DialTimeout.
+				d := net.Dialer{Timeout: t.opts.DialTimeout}
+				c, err = d.DialContext(t.ctx, "tcp", addr)
 			}
 			if err != nil {
 				t.notifyUnreachable(p)
