@@ -1,6 +1,6 @@
 # ISSUE-31 — AtomicWriteStream：Rename 成功但 SyncDir 失败时返回错误、目标却已是新内容（注释/doc 承诺「失败=旧内容保留」）
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-8 L0 正确性评审（`reviews/T-8-correctness.md` @ `5bfb2c8`）
 - **来源**: 评审
 - **关联 worker / 任务**: skiff-fx1 / T-8
@@ -22,7 +22,10 @@
 
 ## 处置
 
-- [ ] 注释 + `docs/L0.md` §2.1 写清阶段语义（Rename 之前失败 → 旧内容保留；Rename 之后 SyncDir 失败 → 目标可能已是新内容，且断电后可能回退旧内容）
-- [ ] 或返回值区分阶段（如 `ErrDurable` 包装），由调用方判断
+- [x] 注释 + `docs/L0.md` §2.1 写清阶段语义（Rename 之前失败 → 旧内容保留；Rename 之后 SyncDir 失败 → 目标可能已是新内容，且断电后可能回退旧内容）
+- [x] 或返回值区分阶段（如 `ErrDurable` 包装），由调用方判断
 
 级别 P2（无已确认数据损坏，错在把话说满）。
+
+
+_closed by T-10（评审 T-10R pass @ skiff-fx1 `fa63947`、测试签核 T-10T pass @ skiff-fx2 `c1cb0ed`，交付 `b6e0f32` 合入 main `8a0e888`）；遗留 P3 见 ISSUE-41/42_

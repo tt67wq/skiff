@@ -1,6 +1,6 @@
 # ISSUE-33 — L0「原子写崩溃点」测试同义反复（不调用被测代码）；SyncDir 变异存活；AtomicWriteStream 失败路径零覆盖
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-9 L0 契约/测试评审（`reviews/T-9-contract.md` @ `d8dd290`）
 - **来源**: 评审
 - **关联 worker / 任务**: skiff-fx2 / T-9
@@ -19,6 +19,9 @@ L1 崩溃一致性依赖的持久化链条（fsync 数据 → rename → fsync �
 
 ## 处置
 
-- [ ] 用故障注入补失败路径测试：路径占位目录让 Rename 失败、只读目录让 SyncDir 失败（断言旧内容/无残留/返回错）、fn 内 panic 的 tmp 清理（见 ISSUE-34）
-- [ ] 崩溃点测试改成调用 `AtomicWriteStream` 并在 fn 内注入失败/panic，或加分步 hook（与 ISSUE-31 语义一起定）
-- [ ] 加一个 `SyncDir` 被调用的可观测断言（如 dir 只读必然报错）让「去掉 SyncDir」变异被杀
+- [x] 用故障注入补失败路径测试：路径占位目录让 Rename 失败、只读目录让 SyncDir 失败（断言旧内容/无残留/返回错）、fn 内 panic 的 tmp 清理（见 ISSUE-34）
+- [x] 崩溃点测试改成调用 `AtomicWriteStream` 并在 fn 内注入失败/panic，或加分步 hook（与 ISSUE-31 语义一起定）
+- [x] 加一个 `SyncDir` 被调用的可观测断言（如 dir 只读必然报错）让「去掉 SyncDir」变异被杀
+
+
+_closed by T-10（评审 T-10R pass @ skiff-fx1 `fa63947`、测试签核 T-10T pass @ skiff-fx2 `c1cb0ed`，交付 `b6e0f32` 合入 main `8a0e888`）；遗留 P3 见 ISSUE-41/42_
