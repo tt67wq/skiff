@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/binary"
 	"io"
 	"math"
 
@@ -58,13 +59,25 @@ func ReadBatch(r io.Reader, maxLen int) ([]Message, error) {
 	return DecodeBatch(payload)
 }
 
-// EncodeBatch encodes the batch payload (uvarint count | count × message).
+// EncodeBatch encodes the batch payload:
+// uvarint ProtocolVersion | uvarint count | count × (uvarint msgLen | body).
 // It does not frame, split or check size limits; encoding cannot fail.
 func EncodeBatch(msgs []Message) []byte {
-	var e codec.Encoder
-	e.U64(uint64(len(msgs)))
+	out := binary.AppendUvarint(nil, ProtocolVersion)
+	out = binary.AppendUvarint(out, uint64(len(msgs)))
 	for i := range msgs {
-		m := &msgs[i]
+		body := encodeMessage(&msgs[i])
+		out = binary.AppendUvarint(out, uint64(len(body)))
+		out = append(out, body...)
+	}
+	return out
+}
+
+// encodeMessage encodes one message body in the strict positional order of
+// docs/L2.md §3.2 (no length prefix; the batch layer adds it).
+func encodeMessage(m *Message) []byte {
+	var e codec.Encoder
+	{
 		e.U64(uint64(m.Type))
 		e.U64(m.ClusterID)
 		e.U64(m.From)
@@ -91,7 +104,7 @@ func EncodeBatch(msgs []Message) []byte {
 			e.PutBytes(s.Data)
 		}
 	}
-	return e.Bytes()
+	return append([]byte(nil), e.Bytes()...)
 }
 
 // copyBytes returns an independent copy of b, preserving nil vs empty so a
@@ -110,6 +123,13 @@ func copyBytes(b []byte) []byte {
 // out of payload: callers may reuse or mutate their buffer freely.
 func DecodeBatch(payload []byte) ([]Message, error) {
 	d := codec.NewDecoder(payload)
+	version, err := d.U64()
+	if err != nil {
+		return nil, err
+	}
+	if version != ProtocolVersion {
+		return nil, ErrVersion
+	}
 	count, err := d.U64()
 	if err != nil {
 		return nil, err
@@ -119,10 +139,27 @@ func DecodeBatch(payload []byte) ([]Message, error) {
 	}
 	msgs := make([]Message, 0, count)
 	for range count {
-		m, err := decodeMessage(d)
+		msgLen, err := d.U64()
 		if err != nil {
 			return nil, err
 		}
+		if msgLen == 0 {
+			return nil, codec.ErrCorrupt
+		}
+		if msgLen > uint64(d.Remaining()) {
+			return nil, codec.ErrShort
+		}
+		// Slice exactly msgLen bytes for the body and rebase the outer
+		// decoder onto the remainder (codec.Decoder has no raw-skip API).
+		start := len(payload) - d.Remaining()
+		body := payload[start : start+int(msgLen)]
+		m, err := decodeMessage(codec.NewDecoder(body))
+		if err != nil {
+			return nil, err
+		}
+		d = codec.NewDecoder(payload[start+int(msgLen):])
+		// Unknown trailing bytes INSIDE the body are ignored (forward
+		// compatibility: additive fields within the same version).
 		msgs = append(msgs, m)
 	}
 	if err := d.Done(); err != nil {

@@ -433,6 +433,7 @@ func TestTCPBadFrameClosesConn(t *testing.T) {
 	var enc codec.Encoder
 	enc.U64(7)
 	enc.U64(99)
+	enc.U64(wire.ProtocolVersion)
 	if err := codec.WriteFrame(conn, enc.Bytes()); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
@@ -467,6 +468,7 @@ func TestTCPBadFrameClosesConn(t *testing.T) {
 	var enc2 codec.Encoder
 	enc2.U64(7)
 	enc2.U64(100)
+	enc2.U64(wire.ProtocolVersion)
 	if err := codec.WriteFrame(conn2, enc2.Bytes()); err != nil {
 		t.Fatalf("write hello2: %v", err)
 	}
@@ -570,6 +572,7 @@ func TestTCPAcceptTemporaryErrorKeepsServing(t *testing.T) {
 	var enc codec.Encoder
 	enc.U64(5)
 	enc.U64(6)
+	enc.U64(wire.ProtocolVersion)
 	client.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if err := codec.WriteFrame(client, enc.Bytes()); err != nil {
 		t.Fatalf("write hello: %v", err)
@@ -901,5 +904,104 @@ func TestTCPUnreachableRejectsSend(t *testing.T) {
 	}
 	if n := len(p.queue); n != base {
 		t.Fatalf("unreachable Sends enqueued %d extra batches, want 0 (M6)", n-base)
+	}
+}
+
+// ---- T-25: hello protocol version ----
+
+func TestHelloVersionMismatch(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	go func() {
+		var e codec.Encoder
+		e.U64(7)
+		e.U64(8)
+		e.U64(wire.ProtocolVersion + 1) // wrong version
+		codec.WriteFrame(client, e.Bytes())
+	}()
+	_, _, err := readHello(server)
+	if !errors.Is(err, wire.ErrVersion) {
+		t.Fatalf("readHello wrong version = %v, want wire.ErrVersion", err)
+	}
+	// old two-field hello (no version): codec.ErrShort
+	server2, client2 := net.Pipe()
+	defer server2.Close()
+	defer client2.Close()
+	go func() {
+		var e codec.Encoder
+		e.U64(7)
+		e.U64(8)
+		codec.WriteFrame(client2, e.Bytes())
+		client2.Close()
+	}()
+	if _, _, err := readHello(server2); !errors.Is(err, codec.ErrShort) {
+		t.Fatalf("readHello old format = %v, want codec.ErrShort", err)
+	}
+	// correct three-field hello passes and returns identity
+	server3, client3 := net.Pipe()
+	defer server3.Close()
+	defer client3.Close()
+	go func() {
+		codec.WriteFrame(client3, helloPayload(9, 10))
+	}()
+	cid, nid, err := readHello(server3)
+	if err != nil || cid != 9 || nid != 10 {
+		t.Fatalf("readHello good = (%d,%d,%v), want (9,10,nil)", cid, nid, err)
+	}
+}
+
+func TestTCPHelloVersionMismatchClosesConn(t *testing.T) {
+	col := newCollector()
+	tr := mustNew(t, "127.0.0.1:0", func(c, n uint64) (string, error) { return "", errors.New("unused") }, Options{})
+	if err := tr.Start(col.onMsg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(tr.Stop)
+
+	conn, err := net.Dial("tcp", tr.Addr())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	var e codec.Encoder
+	e.U64(7)
+	e.U64(99)
+	e.U64(wire.ProtocolVersion + 1)
+	if err := codec.WriteFrame(conn, e.Bytes()); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	// a valid batch after the bad-version hello must never be delivered
+	if err := wire.WriteBatch(conn, []wire.Message{richMsg(wire.Heartbeat, 7, 99, 1, 5)}); err != nil {
+		t.Logf("write batch after bad hello: %v (conn may already be closed)", err)
+	}
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatalf("server did not close connection after version-mismatch hello")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("server kept connection open after version-mismatch hello")
+	}
+	conn.Close()
+	col.mu.Lock()
+	n := len(col.msgs)
+	col.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("onMsg called %d times on version-mismatch connection", n)
+	}
+	// healthy connection with correct version still served
+	conn2, err := net.Dial("tcp", tr.Addr())
+	if err != nil {
+		t.Fatalf("dial2: %v", err)
+	}
+	defer conn2.Close()
+	if err := codec.WriteFrame(conn2, helloPayload(7, 100)); err != nil {
+		t.Fatalf("hello2: %v", err)
+	}
+	if err := wire.WriteBatch(conn2, []wire.Message{richMsg(wire.Heartbeat, 7, 100, 1, 6)}); err != nil {
+		t.Fatalf("batch2: %v", err)
+	}
+	got := col.wait(t, 1, 3*time.Second)
+	if got[0].From != 100 || got[0].LogIndex != 6 {
+		t.Fatalf("healthy conn mismatch: %+v", got[0])
 	}
 }

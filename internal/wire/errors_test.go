@@ -9,10 +9,13 @@ import (
 	"github.com/tt67wq/skiff/internal/codec"
 )
 
-// batchOf wraps message bodies into a count-prefixed batch payload.
+// batchOf wraps message bodies into a v1 batch payload:
+// uvarint version | uvarint count | count × (uvarint msgLen | body).
 func batchOf(bodies ...[]byte) []byte {
-	payload := binary.AppendUvarint(nil, uint64(len(bodies)))
+	payload := binary.AppendUvarint(nil, ProtocolVersion)
+	payload = binary.AppendUvarint(payload, uint64(len(bodies)))
 	for _, b := range bodies {
+		payload = binary.AppendUvarint(payload, uint64(len(b)))
 		payload = append(payload, b...)
 	}
 	return payload
@@ -82,7 +85,8 @@ func TestDecodeErrors(t *testing.T) {
 	})
 
 	t.Run("count-too-large", func(t *testing.T) {
-		payload := binary.AppendUvarint(nil, MaxBatchMsgs+1)
+		payload := binary.AppendUvarint(nil, ProtocolVersion)
+		payload = binary.AppendUvarint(payload, MaxBatchMsgs+1)
 		if _, err := DecodeBatch(payload); !errors.Is(err, codec.ErrTooLarge) {
 			t.Fatalf("count %d = %v, want codec.ErrTooLarge", MaxBatchMsgs+1, err)
 		}
