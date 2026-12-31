@@ -2,7 +2,10 @@
 // codec (docs/L2.md §1–§3). It only moves bytes between nodes: no raft logic,
 // no retransmission of semantic messages.
 //
-// A batch is `uvarint count | count × message` wrapped in a codec frame.
+// A batch is `uvarint ProtocolVersion | uvarint count | count × (uvarint
+// msgLen | message body)` wrapped in a codec frame. Unknown trailing bytes
+// inside a message body are ignored (additive evolution within a version);
+// incompatible changes must bump ProtocolVersion (docs/L2.md §3.2).
 // WriteBatch splits long slices into frames of at most MaxBatchMsgs messages;
 // ReadBatch reads exactly one frame. EncodeBatch/DecodeBatch work on the bare
 // payload without framing; size limits are the caller's responsibility on the

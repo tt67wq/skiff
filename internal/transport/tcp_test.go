@@ -433,6 +433,7 @@ func TestTCPBadFrameClosesConn(t *testing.T) {
 	var enc codec.Encoder
 	enc.U64(7)
 	enc.U64(99)
+	enc.U64(wire.ProtocolVersion)
 	if err := codec.WriteFrame(conn, enc.Bytes()); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
@@ -467,6 +468,7 @@ func TestTCPBadFrameClosesConn(t *testing.T) {
 	var enc2 codec.Encoder
 	enc2.U64(7)
 	enc2.U64(100)
+	enc2.U64(wire.ProtocolVersion)
 	if err := codec.WriteFrame(conn2, enc2.Bytes()); err != nil {
 		t.Fatalf("write hello2: %v", err)
 	}
@@ -570,6 +572,7 @@ func TestTCPAcceptTemporaryErrorKeepsServing(t *testing.T) {
 	var enc codec.Encoder
 	enc.U64(5)
 	enc.U64(6)
+	enc.U64(wire.ProtocolVersion)
 	client.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if err := codec.WriteFrame(client, enc.Bytes()); err != nil {
 		t.Fatalf("write hello: %v", err)

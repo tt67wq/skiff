@@ -278,16 +278,20 @@ func (t *TCP) acceptLoop(ln net.Listener) {
 	}
 }
 
-// helloPayload builds the first-frame payload: U64(clusterID) | U64(nodeID).
+// helloPayload builds the first-frame payload:
+// U64(clusterID) | U64(nodeID) | uvarint wire.ProtocolVersion.
 func helloPayload(clusterID, nodeID uint64) []byte {
 	var e codec.Encoder
 	e.U64(clusterID)
 	e.U64(nodeID)
+	e.U64(wire.ProtocolVersion)
 	return e.Bytes()
 }
 
-// readHello reads and validates the hello frame. Identity is informational
-// only (logs / future use); message From fields are never overridden.
+// readHello reads and validates the hello frame, including the protocol
+// version: a mismatch returns wire.ErrVersion (readLoop closes the connection
+// without calling onMsg); an old two-field hello yields codec.ErrShort.
+// Identity is informational only; message From fields are never overridden.
 func readHello(conn net.Conn) (clusterID, nodeID uint64, err error) {
 	payload, err := codec.ReadFrame(conn, 64)
 	if err != nil {
@@ -299,6 +303,13 @@ func readHello(conn net.Conn) (clusterID, nodeID uint64, err error) {
 	}
 	if nodeID, err = d.U64(); err != nil {
 		return 0, 0, err
+	}
+	version, err := d.U64()
+	if err != nil {
+		return 0, 0, err
+	}
+	if version != wire.ProtocolVersion {
+		return 0, 0, wire.ErrVersion
 	}
 	if err = d.Done(); err != nil {
 		return 0, 0, err

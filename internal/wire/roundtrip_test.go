@@ -238,7 +238,7 @@ func TestBatchSplitAndEmpty(t *testing.T) {
 
 	t.Run("empty-batch-frame", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := codec.WriteFrame(&buf, []byte{0}); err != nil { // count = 0
+		if err := codec.WriteFrame(&buf, []byte{ProtocolVersion, 0}); err != nil { // version | count = 0
 			t.Fatal(err)
 		}
 		msgs, err := ReadBatch(&buf, 0)
@@ -248,7 +248,7 @@ func TestBatchSplitAndEmpty(t *testing.T) {
 		if msgs == nil || len(msgs) != 0 {
 			t.Fatalf("ReadBatch(count=0) = %#v, want non-nil empty slice", msgs)
 		}
-		got, err := DecodeBatch([]byte{0})
+		got, err := DecodeBatch([]byte{ProtocolVersion, 0})
 		if err != nil || got == nil || len(got) != 0 {
 			t.Fatalf("DecodeBatch(count=0) = %#v, %v; want non-nil empty slice, nil", got, err)
 		}
