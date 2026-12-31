@@ -8,6 +8,7 @@ package snapshot
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,10 @@ import (
 	"github.com/tt67wq/skiff/internal/fileutil"
 	"github.com/tt67wq/skiff/internal/storage"
 )
+
+// FormatVersion is the on-disk layout version of the snapshot meta frame.
+// Any incompatible layout change MUST bump it.
+const FormatVersion = 1
 
 // Store implements storage.SnapshotStore.
 type Store struct {
@@ -86,7 +91,10 @@ func (s *Store) Open() (storage.SnapshotMeta, io.ReadCloser, bool, error) {
 // List implements storage.SnapshotStore. Files that are unreadable, have a
 // corrupt meta frame, or whose file-name index disagrees with the embedded
 // meta.Index are skipped (ISSUE-23: a mismatch would steer Open to a
-// nonexistent path and make KeepOnly delete the wrong file).
+// nonexistent path and make KeepOnly delete the wrong file). A meta frame
+// with an unsupported FormatVersion is NOT skipped: storage.ErrVersion is
+// returned (T-26), so Open never silently falls back past an incompatible
+// snapshot.
 func (s *Store) List() ([]storage.SnapshotMeta, error) {
 	des, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -104,6 +112,12 @@ func (s *Store) List() ([]storage.SnapshotMeta, error) {
 		}
 		meta, _, merr := readMeta(f)
 		f.Close()
+		if errors.Is(merr, storage.ErrVersion) {
+			// A version mismatch is not corruption: the file was written
+			// by an incompatible build. Skipping it would silently fall
+			// back to an older snapshot (T-26).
+			return nil, merr
+		}
 		if merr != nil {
 			continue
 		}
@@ -163,6 +177,7 @@ func readMeta(f *os.File) (storage.SnapshotMeta, int64, error) {
 
 func encodeMeta(meta storage.SnapshotMeta) []byte {
 	var e codec.Encoder
+	e.U64(FormatVersion)
 	e.U64(meta.Index)
 	e.U64(meta.Term)
 	e.PutBytes(meta.Config)
@@ -171,6 +186,13 @@ func encodeMeta(meta storage.SnapshotMeta) []byte {
 
 func decodeMeta(payload []byte) (storage.SnapshotMeta, error) {
 	d := codec.NewDecoder(payload)
+	version, err := d.U64()
+	if err != nil {
+		return storage.SnapshotMeta{}, err
+	}
+	if version != FormatVersion {
+		return storage.SnapshotMeta{}, storage.ErrVersion
+	}
 	index, err := d.U64()
 	if err != nil {
 		return storage.SnapshotMeta{}, err

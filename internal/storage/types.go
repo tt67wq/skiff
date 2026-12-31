@@ -48,6 +48,8 @@ var (
 	ErrNotFound = errors.New("storage: not found")
 	// ErrCorrupt means the stored data is malformed.
 	ErrCorrupt = errors.New("storage: corrupt data")
+	// ErrVersion means a stored file uses an unsupported format version.
+	ErrVersion = errors.New("storage: unsupported format version")
 )
 
 // LogStore is the raft log. It only deals with index/term numbers and knows
