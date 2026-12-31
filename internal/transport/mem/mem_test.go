@@ -346,13 +346,16 @@ func TestMemDropRateSeed(t *testing.T) {
 // TestMemConcurrentSendNoLoss pins the P1-1 atomicity contract: once every
 // concurrent Send has returned nil, every batch must be delivered — the
 // empty-check and the draining=false clear must happen in one lock section,
-// or a tail-window enqueue is orphaned (T-19R P1-1). 8 senders × 200 rounds,
+// or a tail-window enqueue is orphaned (T-19R P1-1). 32 senders × 1000 rounds,
 // barrier-synchronized per round; after each round's barrier the delivered
 // count must equal the previous count + 8 (each Send returned nil).
 func TestMemConcurrentSendNoLoss(t *testing.T) {
-	const senders, rounds = 8, 200
+	// 32 senders × 1000 rounds: on the pre-fix implementation a single
+	// no-race -count=1 run fails 30/30 trials (T-24 red-form requirement);
+	// the collector id is far outside the sender range to avoid collisions.
+	const senders, rounds = 32, 1000
 	n := New()
-	col := n.Node(1, 9)
+	col := n.Node(1, 1000000)
 	var mu sync.Mutex
 	got := make(map[uint64]int)
 	total := 0
@@ -385,7 +388,7 @@ func TestMemConcurrentSendNoLoss(t *testing.T) {
 				defer wg.Done()
 				<-gate
 				seq := uint64(round*senders + i)
-				if err := ss[i].Send(1, 9, []wire.Message{msg(uint64(i+1), 9, seq)}); err != nil {
+				if err := ss[i].Send(1, 1000000, []wire.Message{msg(uint64(i+1), 1000000, seq)}); err != nil {
 					t.Errorf("round %d sender %d: Send: %v", round, i, err)
 				}
 			}(i)
