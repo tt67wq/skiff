@@ -246,6 +246,10 @@ func NewSnapshot() *Snapshot {
 
 // Save implements storage.SnapshotStore.
 func (s *Snapshot) Save(meta storage.SnapshotMeta, fn func(w io.Writer) error) error {
+	if meta.Index == 0 {
+		// Same precondition as the on-disk store (ISSUE-7).
+		return fmt.Errorf("memstore: invalid index 0")
+	}
 	s.saveCalls++
 	if s.FailSaveN > 0 && s.saveCalls == s.FailSaveN {
 		return ErrInjected

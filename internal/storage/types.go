@@ -64,6 +64,11 @@ type LogStore interface {
 	// Read returns the entries with index in [from, to].
 	//   from < FirstIndex() -> ErrCompacted
 	//   to > Last()         -> clamped to Last()
+	// The caller is responsible for bounding the range size: Read has no
+	// internal limit and to = MaxUint64 reads the whole live log (ISSUE-9).
+	// Fast backup (finding the first index of a conflicting term) is composed
+	// by the layer above from Term + Read; L1 provides no FindConflict
+	// primitive (ISSUE-9).
 	Read(from, to uint64) ([]Entry, error)
 	// Term returns the term of the entry at index.
 	Term(index uint64) (uint64, error)
@@ -73,7 +78,11 @@ type LogStore interface {
 	CompactBefore(boundary uint64) error
 	// Reset discards all entries and sets the log position to (index, term).
 	Reset(index, term uint64) error
-	// FirstIndex returns the index of the first available entry.
+	// FirstIndex returns the index of the first available entry. After a
+	// restart it may REGRESS below a previous CompactBefore boundary: the
+	// compaction frontier is logical, recovery reports the first physically
+	// present entry (allowed by the L1 contract; callers read from the
+	// snapshot point + 1).
 	FirstIndex() uint64
 	// Last returns the last index and term; ok is false for a fresh empty log.
 	Last() (index, term uint64, ok bool)
@@ -83,6 +92,8 @@ type LogStore interface {
 // SnapshotStore stores full state machine snapshots.
 type SnapshotStore interface {
 	// Save writes a snapshot atomically; fn writes the state machine data.
+	// Precondition: meta.Index > 0; Save rejects Index 0 with an error
+	// (ISSUE-7).
 	Save(meta SnapshotMeta, fn func(w io.Writer) error) error
 	// Open opens the newest snapshot. ok is false when there is none.
 	Open() (meta SnapshotMeta, r io.ReadCloser, ok bool, err error)
@@ -93,6 +104,8 @@ type SnapshotStore interface {
 }
 
 // MetaStore stores the HardState in a single atomically replaced file.
+// It has no Close: there is no resource to release (each Save is a complete
+// atomic write; noted for interface symmetry, ISSUE-9).
 type MetaStore interface {
 	Save(HardState) error
 	Load() (HardState, bool, error)
