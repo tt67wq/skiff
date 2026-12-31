@@ -1,6 +1,6 @@
 # ISSUE-26 — 文档缺口：TruncateAfter 段删除崩溃窗口未写明；§3.3 仍写 fileutil.Truncate
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-4R（`reviews/T-4-review.md` @ `4dd7d88`，F3 与 F5）
 - **发现时间**: 2026-12-31T12:55:00Z
 - **来源**: 评审
@@ -18,5 +18,8 @@
 
 ## 处置
 
-- [ ] docs/L1.md §3.4 补 TruncateAfter 段删除窗口语义
-- [ ] docs/L1.md §3.3 措辞与实现对齐
+- [x] docs/L1.md §3.4 补 TruncateAfter 段删除窗口语义
+- [x] docs/L1.md §3.3 措辞与实现对齐
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_

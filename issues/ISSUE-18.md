@@ -1,6 +1,6 @@
 # ISSUE-18 — CompactBefore 删掉含 position 标记的段后，重启永久丢失 Term(快照点)
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-1（`reviews/T-1-correctness.md` @ `5965996`），被审 main @ `7c403c66`
 - **发现时间**: 2026-12-31T10:55:00Z
 - **来源**: 评审
@@ -23,7 +23,10 @@ T-1 探针 `TestProbePosMarkerCompactRestart`：重启前 `Term(100)=5 err=<nil>
 
 ## 处置（修复方向）
 
-- [ ] CompactBefore 保留/迁移 position 标记（删段前把标记重写进新首段），或 rebuild 从快照元数据兜底
-- [ ] 补测试：上述序列 + 重启后 Term(posIndex) 仍可答
+- [x] CompactBefore 保留/迁移 position 标记（删段前把标记重写进新首段），或 rebuild 从快照元数据兜底
+- [x] 补测试：上述序列 + 重启后 Term(posIndex) 仍可答
 - T-4R（F1）复核 T-4 修复：正常路径通过，但崩溃窗口复发（见 ISSUE-25）；T-4 期间 ISSUE-18 不关。
 - T-4bR：ISSUE-18 的语义由 ISSUE-25 关闭确认。
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_

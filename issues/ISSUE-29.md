@@ -1,6 +1,6 @@
 # ISSUE-29 — broken 时 FirstIndex/Last 返回不可信内存值；§3.4 文档未说 resetTo 中间态限制
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-4bR（N3、N4）
 - **发现时间**: 2026-12-31T13:40:00Z
 - **来源**: 评审
@@ -15,5 +15,8 @@
 
 ## 处置
 
-- [ ] N3：注释/文档写明 broken 时 accessor 不可信（或返回零值）
-- [ ] N4：随 ISSUE-27 修复改写 §3.4
+- [x] N3：注释/文档写明 broken 时 accessor 不可信（或返回零值）
+- [x] N4：随 ISSUE-27 修复改写 §3.4
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_

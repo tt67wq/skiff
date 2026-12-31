@@ -1,6 +1,6 @@
 # ISSUE-28 — resetTo 删旧段中途失败：内存/磁盘分裂、重试同一 Reset 死锁
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-4bR（N2），被审 `skiff-fx1` @ `2c7bb84`（`wal.go:905-912`）
 - **发现时间**: 2026-12-31T13:40:00Z
 - **来源**: 评审
@@ -16,6 +16,9 @@
 
 ## 处置
 
-- [ ] Remove 循环忽略 `not exist`（幂等）
-- [ ] 出错后置 `broken`（与 `prependPosition` 的 rebind 失败处置一致）
-- [ ] 红测试 `TestResetToDeleteFailureIsConsistentAfterReopen`
+- [x] Remove 循环忽略 `not exist`（幂等）
+- [x] 出错后置 `broken`（与 `prependPosition` 的 rebind 失败处置一致）
+- [x] 红测试 `TestResetToDeleteFailureIsConsistentAfterReopen`
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_

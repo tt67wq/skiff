@@ -1,6 +1,6 @@
 # ISSUE-27 — resetTo 崩溃中间态的跨段重叠未消解：旧段 stale 条目遮蔽新 Sync 写入（Term 答错）
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-4bR（`reviews/T-4b-review.md` @ `6c3abb5`）N1，被审 `skiff-fx1` @ `2c7bb84`
 - **发现时间**: 2026-12-31T13:40:00Z
 - **来源**: 评审
@@ -25,6 +25,9 @@
 
 ## 处置
 
-- [ ] 恢复侧做**跨段**消解：遇到 position 记录时，把之前所有段中 `lastIndex >= posIndex` 的记录弹出/整段丢弃（物理删除可延后）；段级查找跳过被 marker 覆盖的段
-- [ ] 红测试 `TestResetToMidStateOverlapResolvedAcrossSegments`（必须在崩溃镜像上「续写再读」断言，T-4b 的 `TestResetToCrashKeepsMarker` 只查 Last 抓不到）
-- [ ] Reset 低 index 变体（T-4bR probe2 F：`Read(11,13) n=0`）一并覆盖
+- [x] 恢复侧做**跨段**消解：遇到 position 记录时，把之前所有段中 `lastIndex >= posIndex` 的记录弹出/整段丢弃（物理删除可延后）；段级查找跳过被 marker 覆盖的段
+- [x] 红测试 `TestResetToMidStateOverlapResolvedAcrossSegments`（必须在崩溃镜像上「续写再读」断言，T-4b 的 `TestResetToCrashKeepsMarker` 只查 Last 抓不到）
+- [x] Reset 低 index 变体（T-4bR probe2 F：`Read(11,13) n=0`）一并覆盖
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_

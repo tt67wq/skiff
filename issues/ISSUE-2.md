@@ -1,6 +1,6 @@
 # ISSUE-2 — wal.TruncateAfter 在 CompactBefore 之后越界 panic
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-2（`reviews/T-2-contract.md` @ `33065a3`），被审 main @ `7c403c66`（L1 实现 `beb29b1`）
 - **发现时间**: 2026-12-31T10:30:00Z
 - **来源**: 评审
@@ -44,6 +44,9 @@ follower 冲突回退到快照点是合法调用序列 → 进程崩溃。次生
 
 ## 处置
 
-- [ ] 修 `TruncateAfter`：position 段已被压缩时返回 `ErrCompacted`（或重建位置标记），不 panic
-- [ ] 补测试：上述序列 + 重启后复验
+- [x] 修 `TruncateAfter`：position 段已被压缩时返回 `ErrCompacted`（或重建位置标记），不 panic
+- [x] 补测试：上述序列 + 重启后复验
 - T-1 P1-2（ISSUE-18）指出同源的「position 段被压缩」问题：不 panic 的合法路径也会在重启后丢 `Term(快照点)`。
+
+
+_closed by T-4 / T-4b / T-4c（评审 T-4cR pass @ 6f76032）_
