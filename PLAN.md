@@ -111,7 +111,7 @@ type StateMachine interface {
   func (s *State) Step(msg Message) []Effect
   ```
   `Effect` 是「意图」：`Send(to,msg)` / `Persist(entries, hardState)` / `TruncateAfter(i)` /
-  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)`。真正的 IO 由 L4 执行。
+  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)` / `Reset(snapshot)`（C5 增补）。真正的 IO 由 L4 执行。
 - DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
   不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）；
   **PreVote 用例**：落后节点（term 落后、日志落后）发起预投票被拒，term 不涨、leader 不被打断。
@@ -256,7 +256,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 | C2 | AddNode 要不要要求新节点先追平 | **已定（2026-12-31，不设守卫）**：AddNode 立即生效——leader 应用后 `setRemote(new, match=0, next=lastIndex+1)`，新节点立刻进 quorum，靠正常复制/`InstallSnapshot` 追平；**不做追平守卫、不加 observer/learner 角色**（`match >= lastIndex - CatchUpEntries` 的守卫行不通：非成员收不到复制，match 永远是 0）。参照 dragonboat 默认行为（`internal/raft/raft.go` `addNode`；它另有 observer 角色走「先观察者追平再转正」，skiff 首版不做）。风险与运维注记写进 L3 §3.7 / §6：追平慢或不可达的新节点会立即拉高 quorum、降可用性；调用方应先确保新节点已启动可达再 Add。一次只允许一个 pending 成员变更、被移除节点不得加回 | §3.7 Add 路径与成员变更用例 |
 | C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
 | C4 | D5「不碰 IO」字面界定 | **已定（2026-12-31，按倾向 (a)）**：D5 修订为「**无副作用、无时钟、无 goroutine；允许对 L4 拥有的状态做只读查询**」。L3 持只读 `LogView` 接口（`FirstIndex/LastIndex/Term/Entries`），L4 用 wal 包适配器注入（`Term`→`LogStore.Term`、`Entries`→`LogStore.Read`、快照点 term 由 wal position 记录回答），测试用内存实现；**日志的一切修改只经 Effect 发生**。拒绝 (b)：Step 要查哪些 index 取决于消息内容，L4 预灌等于复刻 L3 判断逻辑。参照 dragonboat 的只读 `Log` 接口 / etcd/raft `Storage` 同构 | §2.2 边界定稿（§3.3 Hint 扫描、§3.2 日志新旧比较照草案写） |
-| C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | 增补 `EffectReset` | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
+| C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | **已定（2026-12-31，按 (a)）**：增补 `EffectReset`（PLAN §3 L3 Effect 名单与修订稿 §1.3 同步）；`EffectReset` 必带快照（见 P2-4）。拒绝 (b)：`TruncateAfter(0)` 表达不了快照点 term。L1 `LogStore.Reset(index, term)` 已就绪（先写 position 标记 fsync 再删旧段） | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
 
 **B. 评审新增待确认（CR-1..CR-5）**
 
@@ -275,7 +275,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 | P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | **已定（2026-12-31，同 C1 机制）**：ctx 回显当轮次锚点，不加水水位/轮次号。`readIndex.pending` 用 `map[ctx]*readStatus`；只计 `HeartbeatResp{Hint == 该 ctx}` 的 ack；旧轮 resp 带旧 ctx 或 0 → pending 查不到 → 不计；放行后从 pending 删；退位清空 pending。dragonboat `internal/raft/readindex.go` `confirm(ctx, from, quorum)` 同构 |
 | P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | 统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式，I5 补断言 |
 | P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | 写明：follower 收心跳重设 electionDeadline；leader 收 resp 置 recentActive、每 ElectionTick 清窗；或首版删掉 |
-| P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | Effect 加 `Snapshot *wire.Snapshot`（或 Reset 必填 Meta+Data），注释写死 L4 执行序 |
+| P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | **已定（2026-12-31，随 C5 一并进修订稿）**：`Effect` 加 `Snapshot *wire.Snapshot`（Meta+Data 必填，仅 EffectReset 用）；`EffectReset` 的 `Index/Term` = 快照点、`Snapshot` 必非 nil。L4 执行序写死：**`RecoverFromSnapshot(Snapshot.Data)` → `LogStore.Reset(Index, Term)` → commitIndex = Index 并持久化 → `Send(InstallSnapshotResp)`**（状态机恢复失败 fail-stop，不得 Reset）。修订稿 §1.3 Effect 注释 + §3.4 第 3 点按此写 |
 
 **D. 还挂着的老 ISSUE（open，动前不改）**
 
@@ -308,3 +308,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v16：§11.1 拍板 C1 与 P2-1——ReadIndex 复用 `Hint` 装 ctx（不加字段、不改 L2 编码），`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显，ctx 回显即轮次锚点（参照 dragonboat，回包必须回请求自己的 ctx）
 - 2026-12-31 v17：§11.1 拍板 C2——AddNode 不设追平守卫，立即给投票权，靠正常复制/快照追平（同 dragonboat 默认，不加 observer/learner 角色）
 - 2026-12-31 v18：§11.1 拍板 C4——D5 界定为「无副作用、无时钟、无 goroutine；允许经只读 LogView 做只读查询」，D5 决策表与 §3 L3 描述同步
+- 2026-12-31 v19：§11.1 拍板 C5（增补 `EffectReset`）与 P2-4（`EffectReset` 必带 `Snapshot` Meta+Data，L4 执行序 RecoverFromSnapshot → Reset → Commit → Send）；§3 L3 Effect 名单同步
