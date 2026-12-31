@@ -19,3 +19,9 @@ T-8 探针：0644 的 `state` 被 `AtomicWrite` 覆盖后变 `-rw-------`；`sna
 ## 处置
 
 - [ ] 二选一：rename 前 `tmp.Chmod(0o644)`（或继承旧目标 mode）；或文档写明「原子写产物为 0600」
+
+
+## T-10R 评审补记（`skiff-fx1` @ `fa63947`，pass）
+
+- 实现照 conductor 取舍：rename 前 `tmp.Chmod(0o644)`，新文件与覆盖统一 0644；T-10R 证实 meta/state 与 snapshot 从 0600 变 0644，与 wal 段一致，T-8 指出的不一致消除。
+- P3 保留意见：**已有 0600 文件被 AtomicWrite 覆盖后会被静默拓宽成 0644**（探针 `TestProbe0600Widened`）。若将来上层把敏感数据落盘并刻意收紧权限，会被拓宽；建议 docs §2.1 加一句说明（随 T-10 合入后再处理或留待 ISSUE-4）。
