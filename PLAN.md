@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v21 · 2027-01-01 · 待确认项见 §11
+> 状态：v23 · 2027-01-01 · 待确认项见 §11
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -91,24 +91,7 @@ type StateMachine interface {
 | L0 原语 `internal/codec` `internal/fileutil` | ✅ 2026-12-30 | `docs/L0.md` |
 | L1 存储 `internal/storage` `wal` `snapshot` `meta` `memstore` | ✅ 2026-12-30 | `docs/L1.md` |
 | L2 传输 `internal/wire` `internal/transport` | ✅ 2026-12-31 | `docs/L2.md` |
-| L3 Raft 核心 `internal/raft` | 📝 设计定稿（未实现）2026-12-31 | `docs/L3.md` |
-
-### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
-
-- 职责：term / votedFor / 角色、**PreVote 预投票**、日志内存索引、复制进度 tracker、选举与心跳、
-  日志匹配与提交规则（**只提交当前 term**）、快照触发判定、单步成员变更、ReadIndex 状态。
-- 关键设计：**纯函数式状态机**，不做 IO 副作用（只读 `LogView` 查询除外，C4）、不碰时钟、不起 goroutine：
-  ```go
-  type State struct{ ... }
-  func NewState(cfg Config, peers map[uint64]string) *State
-  func (s *State) Tick(now uint64) []Effect
-  func (s *State) Step(msg Message) []Effect
-  ```
-  `Effect` 是「意图」（9 种：`Send`/`Persist`/`TruncateAfter`/`Commit`/`Apply`/`TakeSnapshot`/
-  `CompactBefore`/`Reset`/`ReadyToRead`，签名见 `docs/L3.md` §1.3）。真正的 IO 由 L4 执行。
-- DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
-  不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）；
-  **PreVote 用例**：落后节点（term 落后、日志落后）发起预投票被拒，term 不涨、leader 不被打断。
+| L3 Raft 核心 `internal/raft` | ✅ 2027-01-01 | `docs/L3.md` |
 
 ### L4 驱动层 — `internal/group`（~1200 行）
 
@@ -175,13 +158,13 @@ type StateMachine interface {
 | P0 | L0 | 编解码 / 帧 / 原子写单测通过 ✅ 2026-12-30 | 0.5 周 |
 | P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 ✅ 2026-12-30 | 1 周 |
 | P2 | L2 | TCP 传输回环、重连、丢包注入通过 ✅ 2026-12-31 | 1 周 |
-| P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 | 1.5 周 |
+| P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 ✅ 2027-01-01 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
 | P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-剩余约 7 周（单人，P3–P7）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
+剩余约 5.5 周（单人，P4–P7）。P3 已过（2027-01-01）：算法核心已证明可用，之后全是接 IO。
 
 ## 7. 已完成记录
 
@@ -194,11 +177,13 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
+| L3 | `internal/raft` | 1855 | — | 19 契约测试；12/12 变异杀（T-28T2 @ `8309e5f`）；I1–I9 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
 - 基准（M4 Pro / APFS）：`Append` 1 条 + fsync ≈ 4.9 ms；100 条 + fsync ≈ 4.2 ms（每条 42 µs）。
 - 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
 - L2（`internal/wire` + `internal/transport`，含 `mem` / `fault`）：DoD 全过（`docs/L2.md` §8），`go test ./... -race` 全绿（合入 `e525857`）。
+- L3（`internal/raft`，纯函数状态机 `Step/Tick → []Effect`）：DoD 全过（`docs/L3.md` §7）；TDD 红 `96decef` → 绿 `6df4ef5`；评审 fail（T-28R）→ 补断言 T-28P `c45a277` + 修 2 P1/3 P2/3 P3 T-28F `8309e5f`；复核 T-28R2（fx1）与复签 T-28T2（fx3）均 pass @ `8309e5f`；合入 `2f6c460`；P3-1 记 ISSUE-44（推迟）。
 
 ## 8. 测试策略
 
@@ -271,4 +256,5 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2026-12-31 v15：磁盘格式版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 头 `uvarint FormatVersion=1` → `storage.ErrVersion`（快照 `List`/`Open` 上抛）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
 - 2026-12-31 v16–v20：§11.1 C1–C5/CR-1..5/P2-1..4 全部拍板；L3 修订稿落盘 `docs/L3.md`（`5c0f293`，`3756604` 订正 ReadIndex 入口与放行分支）；`docs/L2.md` §3.3 补 `Hint` 四种消息语义
 - 2027-01-01 v22：T-27 评审（fx1 pass）→ `docs/L3.md` 修 2 个 P2（Hint 回退快照判定提到钳制前、PreVote 同意条件正写）+ 5 个 P3 + 补 C2「被移除节点不得加回」（`everRemoved` 进 `SnapshotMeta.Config` 编码）
+- 2027-01-01 v23：**L3 完成并合入**（`2f6c460`）：`internal/raft` 10 生产文件 1855 行 + 3 测试文件；T-28 红→绿→评审 fail（2 P1：ReadIndex 非 voter ack 凑多数、无快照截断回滚失效；3 P2：PreVote Term 与文档矛盾、`stepPreVoteResp/stepVoteResp` 无 voter 校验、Skipf 放水）→ T-28P 补断言（3 存活变异 b/e/h 杀）→ T-28F 修（`8309e5f`）→ T-28R2 + T-28T2 双 pass（12/12 变异杀）；文档裁定落 `c3d17e9`（§3.1 voter 通条、§3.2 PreCandidate 只计 voter 与 Term 钉当前 term、§3.3 日志不匹配拒绝回显请求 term、§3.4 `j` 用新快照点 `idx`、§3.5 ack 只计 voter）；ISSUE-44（harness 挪 `rafttest` 子包，P3-1 推迟）立案；§3 删 L3 小节、§6 P3 ✅、§7 增 L3 行
 - 2027-01-01 v21：**二次瘦身**：§11.1 的 14 条长表压成速查表（详版在 `docs/L3.md` §9）；§3 删已完成的 L2 小节、Effect 名单改指 `docs/L3.md` §1.3；§7 补 L2 一行；§6 标 P2 完成、剩余工期订正；§12 旧条目压缩；头条状态行订正 v11 → v21；派 T-27（fx1 审 `docs/L3.md`）
