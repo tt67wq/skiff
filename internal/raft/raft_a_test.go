@@ -165,6 +165,60 @@ func TestPreVoteRejectsStaleNode(t *testing.T) {
 	if c.peers[l].s.Term() != leaderTerm {
 		t.Fatalf("I8 violated: term changed by PreVote probes")
 	}
+	// T-28P gap 2 (mutant e): receiver with EXPIRED election timer — the
+	// liveness short-circuit is off, so logUpToDate alone decides. Isolate a
+	// follower (heartbeat source stopped), tick past its deadline, then probe
+	// with a stale log (must Reject) and an up-to-date log (must NOT Reject).
+	var f uint64
+	for _, id := range c.ids {
+		if id != l {
+			f = id
+			break
+		}
+	}
+	fp := c.peers[f]
+	fp.tr.Stop()                      // no more heartbeats reach f
+	c.exec(fp, fp.s.Tick(c.now+1000)) // timer expires; probes drop (isolated)
+	if fp.s.Role() != PreCandidate {
+		t.Fatalf("isolated follower did not start PreVote: role=%v", fp.s.Role())
+	}
+	fTerm := fp.s.Term()
+	fLast := fp.view.LastIndex()
+	fLastTerm, err := fp.view.Term(fLast)
+	if err != nil {
+		t.Fatalf("follower log term: %v", err)
+	}
+	probe := func(logTerm, logIndex uint64) *wire.Message {
+		effs := fp.s.Step(wire.Message{Type: wire.RequestPreVote, From: 9, To: f,
+			Term: fTerm, LogTerm: logTerm, LogIndex: logIndex})
+		for _, e := range effs {
+			if e.Kind == EffectSend && e.Msg.Type == wire.RequestPreVoteResp {
+				m := e.Msg
+				return &m
+			}
+		}
+		return nil
+	}
+	// stale log: same LogTerm, lower LogIndex
+	staleResp := probe(fLastTerm, fLast-1)
+	if staleResp == nil || !staleResp.Reject {
+		t.Fatalf("expired-timer receiver granted stale-log PreVote: %+v (fLast=%d)", staleResp, fLast)
+	}
+	// stale log: strictly lower LogTerm
+	if fLastTerm > 0 {
+		lowerResp := probe(fLastTerm-1, fLast+100)
+		if lowerResp == nil || !lowerResp.Reject {
+			t.Fatalf("expired-timer receiver granted lower-term PreVote: %+v", lowerResp)
+		}
+	}
+	// control: up-to-date log must be granted (proves the agree path is live)
+	okResp := probe(fLastTerm, fLast)
+	if okResp == nil || okResp.Reject {
+		t.Fatalf("expired-timer receiver rejected up-to-date PreVote: %+v", okResp)
+	}
+	if fp.s.Term() != fTerm {
+		t.Fatalf("PreVote probes changed receiver term: %d -> %d", fTerm, fp.s.Term())
+	}
 }
 
 func TestPreVoteStepsDownOnHeartbeat(t *testing.T) {

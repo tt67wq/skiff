@@ -259,8 +259,20 @@ func TestReadIndexCancel(t *testing.T) {
 	if lp.s.PendingReads() != 2 {
 		t.Fatalf("pending=%d, want 2", lp.s.PendingReads())
 	}
+	// T-28P gap 3 (mutant h): white-box — readQueue must shrink with reads.
+	// Both 111/222 are queued (partitioned, ready==false or ready-but-unacked);
+	// a cancel that only deletes reads leaves a queue residue.
+	if len(lp.s.readQueue) != len(lp.s.reads) {
+		t.Fatalf("queue/map out of sync before cancel: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
 	lp.s.CancelReadIndex(111)
+	if len(lp.s.readQueue) != len(lp.s.reads) || len(lp.s.readQueue) != 1 {
+		t.Fatalf("cancel left queue residue: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
 	lp.s.CancelReadIndex(111) // idempotent
+	if len(lp.s.readQueue) != len(lp.s.reads) {
+		t.Fatalf("double cancel corrupted queue: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
 	if lp.s.PendingReads() != 1 {
 		t.Fatalf("cancel did not remove: pending=%d", lp.s.PendingReads())
 	}
@@ -280,7 +292,34 @@ func TestReadIndexCancel(t *testing.T) {
 	if lp.s.PendingReads() != 0 {
 		t.Fatalf("pending after full cancel=%d", lp.s.PendingReads())
 	}
+	if len(lp.s.readQueue) != 0 || len(lp.s.reads) != 0 {
+		t.Fatalf("full cancel left residue: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
 	lp.s.CancelReadIndex(999) // absent ctx: no-op
+	if len(lp.s.readQueue) != len(lp.s.reads) {
+		t.Fatalf("absent-ctx cancel corrupted queue: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
+	// after cancel, a NEW read must queue and release cleanly with no
+	// residue revived from the cancelled entries (white-box ack: the
+	// followers' transports are stopped, so simulate one quorum resp).
+	c.readIndex(l, 333)
+	if len(lp.s.readQueue) != 1 || len(lp.s.reads) != 1 {
+		t.Fatalf("new read not queued alone: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
+	ack := wire.Message{Type: wire.HeartbeatResp, From: fs[0], To: l, Term: lp.s.Term(), Hint: 333}
+	c.exec(lp, lp.s.Step(ack))
+	if lp.s.PendingReads() != 0 || len(lp.s.readQueue) != 0 {
+		t.Fatalf("released read left residue: q=%d m=%d", len(lp.s.readQueue), len(lp.s.reads))
+	}
+	found := false
+	for _, e := range lp.ready {
+		if e.Ctx == 333 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("read 333 never released")
+	}
 }
 
 func TestDeterministicReplay(t *testing.T) {

@@ -128,6 +128,46 @@ func TestHintBackoff(t *testing.T) {
 	if pvStale.Next != pvAfter.Next || pvStale.Match != pvAfter.Match {
 		t.Fatalf("stale rejection moved progress: %+v -> %+v", pvAfter, pvStale)
 	}
+	// T-28P gap 1 (mutant b): SAME-term rejection with Hint < match must
+	// clamp want to match+1 — the `if p.match+1 > want` branch. Re-converge
+	// the follower first so match=m is genuinely confirmed, then feed a
+	// stale rejection carrying Hint=m-2.
+	// Build the confirmed match directly: the leader keeps its progress for
+	// f (the divergence above never touched match), so propose+settle on a
+	// FRESH cluster is unnecessary — instead re-use a clean cluster where
+	// match=m is genuinely confirmed by real replication.
+	c2 := newCluster(cfgs3(), addrs3())
+	l = c2.runUntilLeader(200)
+	if l == 0 {
+		t.Fatal("no leader in fresh cluster")
+	}
+	for _, id := range c2.ids {
+		if id != l {
+			f = id
+			break
+		}
+	}
+	lp = c2.peers[l]
+	c2.propose(l, []byte("m1"))
+	c2.propose(l, []byte("m2"))
+	for i := 0; i < 20; i++ {
+		c2.tick()
+	}
+	pvM, ok := lp.s.ProgressOf(f)
+	if !ok || pvM.Match < 2 {
+		t.Fatalf("follower never converged: %+v ok=%v", pvM, ok)
+	}
+	m := pvM.Match
+	expired := wire.Message{Type: wire.AppendEntriesResp, From: f, To: l,
+		Term: lp.s.Term(), Reject: true, Hint: m - 2}
+	c2.exec(lp, lp.s.Step(expired))
+	pvC, _ := lp.s.ProgressOf(f)
+	if pvC.Match != m {
+		t.Fatalf("Hint<match rejection moved match: %d -> %d", m, pvC.Match)
+	}
+	if pvC.Next != m+1 {
+		t.Fatalf("Hint<match not clamped to match+1: next=%d want=%d (hint=%d match=%d)", pvC.Next, m+1, m-2, m)
+	}
 }
 
 func TestCommitOnlyCurrentTerm(t *testing.T) {
