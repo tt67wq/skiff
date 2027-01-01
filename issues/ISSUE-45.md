@@ -45,3 +45,9 @@
 - 补一个 `internal/raft` 用例或 L5 用例：两个读在 `readOnlyCommitted == false` 期间排队 →
   noop 提交后各自被自己的轮次放行，且先入队的那个不会被后入队的 ack 提前放行或饿死。
 - 若要严格对齐 dragonboat 的前缀批量放行，属于可选优化，不阻塞后续层。
+
+## 回填（T-29 审计 `reviews/T-29-audit.md` §6）
+
+- dragonboat 前缀批量放行的安全性依赖两条专用防线：`readindex.go:50-58` 的 addRequest index 单调 panic，
+  与 `:101-104` 的 confirm index 统一改写；skiff 每读独立轮 + 独立 index，两条都不需要。
+- 审计仍记为未验证：排队两读不饿死用例 + L5 读超时契约（原处置不变）。
