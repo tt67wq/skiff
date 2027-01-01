@@ -79,10 +79,15 @@ func TestCommittedPrefixNotTruncated(t *testing.T) {
 	// normal replication still works afterwards (the follower stepped its
 	// term up on the forged message; a re-election at a higher term heals).
 	c.exec(fp, effs)
-	l2 := c.runUntilLeader(400)
+	var l2 uint64
+	for i := 0; i < 400 && l2 == 0; i++ {
+		c.tick()
+		l2 = c.leader()
+	}
 	if l2 == 0 {
 		t.Fatal("cluster never re-elected after forged message")
 	}
+	c.tick()
 	idx, _ := c.propose(l2, []byte("after"))
 	for i := 0; i < 30; i++ {
 		c.tick()
@@ -93,31 +98,36 @@ func TestCommittedPrefixNotTruncated(t *testing.T) {
 }
 
 // T-30 / ISSUE-46 (A-2): a committed ConfigChange must not be rolled back
-// by a forged conflict — the A-1 guard must block it automatically.
+// by a forged conflict — the A-1 guard must block it automatically. Uses
+// Remove 3 (the C2 rejoin-bypass shape): a truncated committed Remove would
+// resurrect node 3 and shrink everRemoved.
 func TestCommittedConfigNotRolledBack(t *testing.T) {
 	c := newCluster(cfgs3(), addrs3())
 	l := c.runUntilLeader(200)
 	if l == 0 {
 		t.Fatal("no leader")
 	}
-	ccIdx, _ := c.proposeCC(l, ConfigChange{Kind: CCAddNode, NodeID: 4, Addr: "n4"})
+	ccIdx, _ := c.proposeCC(l, ConfigChange{Kind: CCRemoveNode, NodeID: 3})
 	if ccIdx == 0 {
-		t.Fatal("Add 4 rejected")
+		t.Fatal("Remove 3 rejected")
 	}
 	for i := 0; i < 20; i++ {
 		c.tick()
 	}
 	var f uint64
 	for _, id := range c.ids {
-		if id != l {
+		if id != l && id != 3 {
 			f = id
 			break
 		}
 	}
 	fp := c.peers[f]
-	if fp.s.CommitIndex() < ccIdx || !fp.s.Voters()[4] {
-		t.Fatalf("setup: config not committed on follower: commit=%d idx=%d voters=%v",
+	if fp.s.CommitIndex() < ccIdx || fp.s.Voters()[3] {
+		t.Fatalf("setup: Remove not committed on follower: commit=%d idx=%d voters=%v",
 			fp.s.CommitIndex(), ccIdx, fp.s.Voters())
+	}
+	if !fp.s.everRemoved[3] {
+		t.Fatalf("setup: everRemoved missing 3")
 	}
 	prevTerm, _ := fp.view.Term(ccIdx - 1)
 	fake := wire.Message{Type: wire.AppendEntries, From: 9, To: f,
@@ -139,17 +149,26 @@ func TestCommittedConfigNotRolledBack(t *testing.T) {
 	if resp == nil || !resp.Reject {
 		t.Fatalf("committed-config overwrite not rejected: %+v", resp)
 	}
-	if !fp.s.Voters()[4] {
-		t.Fatalf("committed Add rolled back: voters=%v", fp.s.Voters())
+	if fp.s.Voters()[3] {
+		t.Fatalf("committed Remove rolled back (node 3 resurrected): voters=%v", fp.s.Voters())
 	}
-	if len(fp.s.everRemoved) != 0 {
-		t.Fatalf("everRemoved mutated: %v", fp.s.everRemoved)
+	if !fp.s.everRemoved[3] {
+		t.Fatalf("everRemoved lost 3: %v", fp.s.everRemoved)
+	}
+	if tm, _ := fp.view.Term(ccIdx); tm != fp.s.Term()-5 {
+		// term of the cc entry must be the ORIGINAL leader term, not the forged one
+		t.Fatalf("cc entry term changed: %d (forged %d)", tm, fp.s.Term())
 	}
 	c.exec(fp, effs)
-	l2 := c.runUntilLeader(400)
+	var l2 uint64
+	for i := 0; i < 400 && l2 == 0; i++ {
+		c.tick()
+		l2 = c.leader()
+	}
 	if l2 == 0 {
 		t.Fatal("cluster never re-elected after forged config message")
 	}
+	c.tick()
 	idx, _ := c.propose(l2, []byte("after"))
 	for i := 0; i < 30; i++ {
 		c.tick()
