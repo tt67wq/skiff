@@ -91,6 +91,7 @@ type StateMachine interface {
 | L0 原语 `internal/codec` `internal/fileutil` | ✅ 2026-12-30 | `docs/L0.md` |
 | L1 存储 `internal/storage` `wal` `snapshot` `meta` `memstore` | ✅ 2026-12-30 | `docs/L1.md` |
 | L2 传输 `internal/wire` `internal/transport` | ✅ 2026-12-31 | `docs/L2.md` |
+| L3 Raft 核心 `internal/raft` | 📝 设计定稿（未实现）2026-12-31 | `docs/L3.md` |
 
 ### L2 消息与传输层 — `internal/wire` `internal/transport`（~1000 行，细节见 `docs/L2.md`）
 
@@ -254,7 +255,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 |---|---|---|---|
 | C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | **已定（2026-12-31，参照 dragonboat）**：复用 `Hint` 装 ctx，**不加字段、不改 L2 编码**。ctx = 每次读请求新生成的随机非零 `uint64`（deadline 归 L5，不上 wire）。语义：`ReadIndex.Hint = ctx`；leader 记 `readStatus{index, ctx, acks}`；`Heartbeat.Hint = 待确认读的 ctx`；`HeartbeatResp.Hint` 原样回显；`ReadIndexResp{LogIndex, Hint = s.ctx}`（回**请求自己的** ctx——dragonboat `handleReadIndexLeaderConfirmation` 回的是确认那轮心跳的 `m.Hint`，多 ctx 被一次 confirm 放行时老请求会收错 ctx，别学）；follower 转发 `ReadIndex` 时原样带 Hint。写进 `docs/L2.md` §3.3（Hint 在 4 种消息里的含义）与 L3 §3.5。dragonboat 参照：`raftpb.SystemCtx{Low,High}` 拆进 `Message.Hint/HintHigh`（`request.go` `pendingReadIndex.genCtx`、`internal/raft/readindex.go`、`raft.go` `handleLeaderReadIndex`/`handleHeartbeatMessage`/`handleLeaderHeartbeatResp`） | §1.4 / §3.5 定稿与 L5 对接 |
 | C2 | AddNode 要不要要求新节点先追平 | **已定（2026-12-31，不设守卫）**：AddNode 立即生效——leader 应用后 `setRemote(new, match=0, next=lastIndex+1)`，新节点立刻进 quorum，靠正常复制/`InstallSnapshot` 追平；**不做追平守卫、不加 observer/learner 角色**（`match >= lastIndex - CatchUpEntries` 的守卫行不通：非成员收不到复制，match 永远是 0）。参照 dragonboat 默认行为（`internal/raft/raft.go` `addNode`；它另有 observer 角色走「先观察者追平再转正」，skiff 首版不做）。风险与运维注记写进 L3 §3.7 / §6：追平慢或不可达的新节点会立即拉高 quorum、降可用性；调用方应先确保新节点已启动可达再 Add。一次只允许一个 pending 成员变更、被移除节点不得加回 | §3.7 Add 路径与成员变更用例 |
-| C3 | PreVote 要不要 Config 开关 | 恒开，不做开关 | §1.2 Config 字段 / NewState 签名 |
+| C3 | PreVote 要不要 Config 开关 | **已定（2026-12-31）**：恒开，无开关（`Config` 无 PreVote 字段）；混合开关的集群行为未定义、测试矩阵翻倍。写进 L3 修订稿 §1.2/§6 | §1.2 Config 字段 / NewState 签名 |
 | C4 | D5「不碰 IO」字面界定 | **已定（2026-12-31，按倾向 (a)）**：D5 修订为「**无副作用、无时钟、无 goroutine；允许对 L4 拥有的状态做只读查询**」。L3 持只读 `LogView` 接口（`FirstIndex/LastIndex/Term/Entries`），L4 用 wal 包适配器注入（`Term`→`LogStore.Term`、`Entries`→`LogStore.Read`、快照点 term 由 wal position 记录回答），测试用内存实现；**日志的一切修改只经 Effect 发生**。拒绝 (b)：Step 要查哪些 index 取决于消息内容，L4 预灌等于复刻 L3 判断逻辑。参照 dragonboat 的只读 `Log` 接口 / etcd/raft `Storage` 同构 | §2.2 边界定稿（§3.3 Hint 扫描、§3.2 日志新旧比较照草案写） |
 | C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | **已定（2026-12-31，按 (a)）**：增补 `EffectReset`（PLAN §3 L3 Effect 名单与修订稿 §1.3 同步）；`EffectReset` 必带快照（见 P2-4）。拒绝 (b)：`TruncateAfter(0)` 表达不了快照点 term。L1 `LogStore.Reset(index, term)` 已就绪（先写 position 标记 fsync 再删旧段） | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
 
@@ -262,19 +263,19 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 
 | 编号 | 问题 | 倾向 |
 |---|---|---|
-| CR-1 | 选举随机化 Seed 来源；全集群同值时 `Seed^id` 首输出可能相关 | 每节点独立 Seed（hash(clusterID, nodeID, 启动盐)），文档写死「不得全集群同值」 |
-| CR-2 | `Tick(now)` 的 now 单位/起点/跳变；ElectionTick 与 HeartbeatTick 是否同单位 | 同一 tick 计数、起点 0、允许跳变 |
-| CR-3 | StaleRead 走不走 L3 | 不走，L4 直接读本地 appliedIndex |
-| CR-4 | 同一次返回里多个 `Persist` 的合并规则（L4 要攒批 fsync） | 约定一次返回至多一个 `Persist`，写进 §1.3 次序约定 |
-| CR-5 | `ClusterID` 谁填（L3 State 无 clusterID 字段） | L4 发送前统一填，写进 EffectSend 注释 |
+| CR-1 | 选举随机化 Seed 来源；全集群同值时 `Seed^id` 首输出可能相关 | **已定（2026-12-31）**：每节点独立 Seed，L4 用 `hash(clusterID, nodeID, 启动盐)` 派生；文档写死「不得全集群同值」；State 内 splitmix64 状态 = `cfg.Seed ^ id`；测试用固定 Seed |
+| CR-2 | `Tick(now)` 的 now 单位/起点/跳变；ElectionTick 与 HeartbeatTick 是否同单位 | **已定（2026-12-31）**：now = tick 计数（整数）、起点 0、两者同单位；允许跳变（一次前进多个 tick）——到期事件一次性触发、不按跳过量补发，deadline 重设一律基于 now；now 回退视为调用方 bug，该次 Tick 忽略 |
+| CR-3 | StaleRead 走不走 L3 | **已定（2026-12-31）**：不走，L4/L5 直接读本地 appliedIndex 上的状态，不经 L3、不发消息 |
+| CR-4 | 同一次返回里多个 `Persist` 的合并规则（L4 要攒批 fsync） | **已定（2026-12-31）**：约定一次返回至多一个 `Persist`（写进 L3 修订稿 §1.3 次序约定），L4 每批只做一次 fsync |
+| CR-5 | `ClusterID` 谁填（L3 State 无 clusterID 字段） | **已定（2026-12-31）**：L4 发送前统一填（写进 `EffectSend` 注释）；State 不持有 clusterID |
 
 **C. 4 条 P2（照草案原文写码会写错，派实现前先出修订稿）**
 
 | 编号 | 问题 | 修法 |
 |---|---|---|
 | P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | **已定（2026-12-31，同 C1 机制）**：ctx 回显当轮次锚点，不加水水位/轮次号。`readIndex.pending` 用 `map[ctx]*readStatus`；只计 `HeartbeatResp{Hint == 该 ctx}` 的 ack；旧轮 resp 带旧 ctx 或 0 → pending 查不到 → 不计；放行后从 pending 删；退位清空 pending。dragonboat `internal/raft/readindex.go` `confirm(ctx, from, quorum)` 同构 |
-| P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | 统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式，I5 补断言 |
-| P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | 写明：follower 收心跳重设 electionDeadline；leader 收 resp 置 recentActive、每 ElectionTick 清窗；或首版删掉 |
+| P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | **已定（2026-12-31）**：统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式；I5 补断言 `next >= match+1`、`next >= snapMeta.Index+1`（写进修订稿 §3.3/§5） |
+| P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | **已定（2026-12-31，首版删掉）**：`Progress` 不要 `recentActive` 字段；leader 不因失联主动退位（§6）；PreVote 的「leader 还活着」判据是 follower 自己的 `now < electionDeadline`（收合法心跳/AppendEntries 重设） |
 | P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | **已定（2026-12-31，随 C5 一并进修订稿）**：`Effect` 加 `Snapshot *wire.Snapshot`（Meta+Data 必填，仅 EffectReset 用）；`EffectReset` 的 `Index/Term` = 快照点、`Snapshot` 必非 nil。L4 执行序写死：**`RecoverFromSnapshot(Snapshot.Data)` → `LogStore.Reset(Index, Term)` → commitIndex = Index 并持久化 → `Send(InstallSnapshotResp)`**（状态机恢复失败 fail-stop，不得 Reset）。修订稿 §1.3 Effect 注释 + §3.4 第 3 点按此写 |
 
 **D. 还挂着的老 ISSUE（open，动前不改）**
@@ -309,3 +310,4 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 - 2026-12-31 v17：§11.1 拍板 C2——AddNode 不设追平守卫，立即给投票权，靠正常复制/快照追平（同 dragonboat 默认，不加 observer/learner 角色）
 - 2026-12-31 v18：§11.1 拍板 C4——D5 界定为「无副作用、无时钟、无 goroutine；允许经只读 LogView 做只读查询」，D5 决策表与 §3 L3 描述同步
 - 2026-12-31 v19：§11.1 拍板 C5（增补 `EffectReset`）与 P2-4（`EffectReset` 必带 `Snapshot` Meta+Data，L4 执行序 RecoverFromSnapshot → Reset → Commit → Send）；§3 L3 Effect 名单同步
+- 2026-12-31 v20：§11.1 拍板余下全部 C3 / CR-1..5 / P2-2 / P2-3；L3 修订稿落盘 `docs/L3.md`（进 main）；`docs/L2.md` §3.3 补 `Hint` 在 Heartbeat/ReadIndex 四种消息里的语义（C1）
