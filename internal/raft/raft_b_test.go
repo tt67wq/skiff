@@ -215,6 +215,11 @@ func TestEffectOrderPersistBeforeSend(t *testing.T) {
 	if pi == -1 || (firstSend != -1 && pi > firstSend) {
 		t.Fatalf("Propose order: pi=%d firstSend=%d", pi, firstSend)
 	}
+	// settle replication so the follower holds the leader's full log; the
+	// direct Step below then appends a genuinely NEW entry (Persist path).
+	for i := 0; i < 5; i++ {
+		c.tick()
+	}
 	// 2. follower AppendEntries: Persist -> Send(resp) -> Commit/Apply
 	last := lp.view.LastIndex()
 	prevTerm, _ := lp.view.Term(last)

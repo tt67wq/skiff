@@ -36,10 +36,13 @@ type peer struct {
 // cluster is a deterministic single-goroutine harness: N States wired by
 // transport/mem, effects executed synchronously in returned order.
 type cluster struct {
-	net   *mem.Network
-	peers map[uint64]*peer
-	ids   []uint64
-	now   uint64
+	net      *mem.Network
+	peers    map[uint64]*peer
+	ids      []uint64
+	now      uint64
+	depth    int
+	maxDepth int
+	outbox   []sentMsg
 }
 
 func newCluster(cfgs map[uint64]Config, addrs map[uint64]string) *cluster {
@@ -79,8 +82,41 @@ func sortU64(a []uint64) {
 
 // deliver steps one message into a node and executes its effects.
 func (c *cluster) deliver(to uint64, m wire.Message) {
+	c.depth++
+	if c.depth > c.maxDepth {
+		c.maxDepth = c.depth
+	}
+	if c.depth > 64 {
+		c.depth--
+		return
+	}
 	p := c.peers[to]
 	c.exec(p, p.s.Step(m))
+	c.depth--
+	if c.depth == 0 {
+		c.flushOutbox()
+	}
+}
+
+type sentMsg struct {
+	from *peer
+	e    Effect
+}
+
+func (c *cluster) flushOutbox() {
+	for len(c.outbox) > 0 {
+		batch := c.outbox
+		c.outbox = nil
+		for _, sm := range batch {
+			c.depth++
+			if c.depth > 64 {
+				c.depth--
+				continue
+			}
+			c.sendNow(sm.from, sm.e)
+			c.depth--
+		}
+	}
 }
 
 // step sends one message directly (bypasses the network; used to construct
@@ -96,9 +132,16 @@ func (c *cluster) tick() { c.now++; c.tickTo(c.now) }
 
 func (c *cluster) tickTo(now uint64) {
 	c.now = now
+	// Phase 1: compute every node's Tick effects with clocks aligned but
+	// WITHOUT executing them (no messages on the wire yet).
+	var pend [][]Effect
 	for _, id := range c.ids {
-		p := c.peers[id]
-		c.exec(p, p.s.Tick(now))
+		pend = append(pend, c.peers[id].s.Tick(now))
+	}
+	// Phase 2: execute in id order; synchronous delivery sees every peer's
+	// clock already at 'now' (L4 injects the tick before processing effects).
+	for i, id := range c.ids {
+		c.exec(c.peers[id], pend[i])
 	}
 }
 
@@ -158,18 +201,29 @@ func (c *cluster) exec(p *peer, effs []Effect) {
 				panic(err)
 			}
 		case EffectSend:
-			m := e.Msg
-			m.ClusterID = 1
-			if m.Type == wire.InstallSnapshot && m.Snapshot != nil && m.Snapshot.Data == nil {
-				m.Snapshot.Data = []byte("snap-data") // L4 fills Data (test stand-in)
-			}
-			if err := p.tr.Send(1, e.To, []wire.Message{m}); err != nil {
-				panic(err)
-			}
+			// Two-phase message handling (L4 model): Step runs to
+			// completion first (all local effects, incl. Persist/Apply,
+			// execute), THEN messages hit the wire. The synchronous mem
+			// trampoline would otherwise deliver mid-Step, letting the
+			// peer observe half-executed effects.
+			c.outbox = append(c.outbox, sentMsg{from: p, e: e})
 		case EffectReadyToRead:
 			p.ready = append(p.ready, e) // L5 stand-in
 		}
 	}
+	if c.depth == 0 {
+		c.flushOutbox()
+	}
+}
+
+func (c *cluster) sendNow(p *peer, e Effect) {
+	m := e.Msg
+	m.ClusterID = 1
+	if m.Type == wire.InstallSnapshot && m.Snapshot != nil && m.Snapshot.Data == nil {
+		m.Snapshot.Data = []byte("snap-data") // L4 fills Data (test stand-in)
+	}
+	// Send failure is a drop (L2 contract): raft retries via ticks.
+	_ = p.tr.Send(1, e.To, []wire.Message{m})
 }
 
 // leader returns the id of the unique Leader, or 0.
@@ -186,11 +240,14 @@ func (c *cluster) leader() uint64 {
 	return l
 }
 
-// runUntilLeader ticks until a leader exists or the budget runs out.
+// runUntilLeader ticks until a leader exists, then one more tick so the
+// leader's noop commit finalizes (Persist entries reach LogView only after
+// execution).
 func (c *cluster) runUntilLeader(budget int) uint64 {
 	for i := 0; i < budget; i++ {
 		if l := c.leader(); l != 0 {
-			return l
+			c.tick()
+			return c.leader()
 		}
 		c.tick()
 	}

@@ -83,12 +83,23 @@ func TestMembershipNoRejoin(t *testing.T) {
 	}
 	snap := storage.SnapshotMeta{Index: c.peers[l].s.CommitIndex(), Term: c.peers[l].s.Term(), Config: cfgBytes}
 	l2 := NewMemLog()
-	s2 := NewState(baseCfg(1), nil, l2, storage.HardState{Term: snap.Term, Commit: snap.Index}, snap)
-	// make s2 leader of its own view by single-node election is not needed:
-	// ProposeConfigChange checks everRemoved before role? spec: leader-only.
-	// Drive s2 to leader via ticks with single-voter config from snapshot.
+	// Restore node l with a SOLO voter set (the documented restart-after-
+	// remove-peers path): snapshot Config keeps everRemoved={3} but voters
+	// is just {l}, so the rebuilt state can elect itself and we can probe
+	// ProposeConfigChange's everRemoved guard.
+	solo := map[uint64]bool{l: true}
+	soloBytes := encodeVotersOf(solo, map[uint64]string{l: "n1"}, map[uint64]bool{3: true})
+	snap.Config = soloBytes
+	s2 := NewState(baseCfg(l), nil, l2, storage.HardState{Term: snap.Term, Commit: snap.Index}, snap)
+	var effs2 []Effect
 	for i := uint64(1); i <= 60 && s2.Role() != Leader; i++ {
-		s2.Tick(i * 100)
+		effs2 = s2.Tick(i * 100)
+		for _, e := range effs2 {
+			if e.Kind == EffectPersist && len(e.Entries) > 0 {
+				_ = l2.L.Append(e.Entries)
+				_ = l2.L.Sync()
+			}
+		}
 	}
 	if s2.Role() != Leader {
 		t.Fatalf("rebuilt state never led: role=%v voters=%v", s2.Role(), s2.Voters())
@@ -108,11 +119,12 @@ func TestReadIndex(t *testing.T) {
 		c.tick()
 	}
 	lp := c.peers[l]
-	// local read on leader: confirmed by majority heartbeat resp echoes
+	// local read on leader: confirmed by majority heartbeat resp echoes.
+	// With the two-phase harness the request's broadcast round is delivered
+	// during c.readIndex itself, so a healthy majority confirms immediately
+	// (PendingReads back to 0); the pending==1 window is only observable
+	// under partition, asserted below.
 	effs := c.readIndex(l, 777)
-	if lp.s.PendingReads() != 1 {
-		t.Fatalf("read not recorded: pending=%d", lp.s.PendingReads())
-	}
 	_ = effs
 	for i := 0; i < 10 && len(lp.ready) == 0; i++ {
 		c.tick()
@@ -127,8 +139,21 @@ func TestReadIndex(t *testing.T) {
 	if lp.s.PendingReads() != 0 {
 		t.Fatalf("confirmed read not removed")
 	}
-	// stale/wrong ctx resp must not count
+	// stale/wrong ctx resp must not count. Stop BOTH followers' transports
+	// so the 888 round stays pending (quorum 2 needs one follower ack).
+	var fs0 []uint64
+	for _, id := range c.ids {
+		if id != l {
+			fs0 = append(fs0, id)
+		}
+	}
+	for _, f := range fs0 {
+		c.peers[f].tr.Stop()
+	}
 	c.readIndex(l, 888)
+	if lp.s.PendingReads() != 1 {
+		t.Fatalf("read not recorded: pending=%d", lp.s.PendingReads())
+	}
 	bogus := wire.Message{Type: wire.HeartbeatResp, From: 2, To: l, Term: lp.s.Term(), Hint: 999}
 	c.exec(lp, lp.s.Step(bogus))
 	bogus.Hint = 0
@@ -137,17 +162,8 @@ func TestReadIndex(t *testing.T) {
 		t.Fatalf("bogus ctx acks released the read")
 	}
 	c.peers[l].s.CancelReadIndex(888)
-	// minority partition: read must not confirm. Stop both followers'
-	// transports so their resps never reach the leader.
-	var fs []uint64
-	for _, id := range c.ids {
-		if id != l {
-			fs = append(fs, id)
-		}
-	}
-	for _, f := range fs {
-		c.peers[f].tr.Stop()
-	}
+	// minority partition: read must not confirm (followers already stopped).
+	fs := fs0
 	before := len(lp.ready)
 	c.readIndex(l, 999)
 	for i := 0; i < 15; i++ {
@@ -160,11 +176,26 @@ func TestReadIndex(t *testing.T) {
 		t.Fatalf("partitioned read not pending")
 	}
 	lp.s.CancelReadIndex(999)
-	// follower forwards ReadIndex to leader; ReadIndexResp.Hint == requester ctx
-	// (use direct step since transport stopped)
+	// follower forwards ReadIndex to leader; ReadIndexResp.Hint == requester
+	// ctx. Heal the links first: 15 partitioned ticks expired the follower's
+	// election timer (leaderID reset to 0), and a leaderless follower drops
+	// reads by design — re-establish leadership knowledge via a heartbeat.
 	f := fs[0]
 	fp := c.peers[f]
-	fwd := fp.s.Step(wire.Message{Type: wire.ReadIndex, From: f, To: f, Term: lp.s.Term(), Hint: 555})
+	// The stopped followers' election timers expired during the partition
+	// ticks (they may even have self-elected). Re-teach leadership with one
+	// legal higher-term heartbeat from l — mirrors what happens after a
+	// real heal + re-election, without running a full election here.
+	hbTerm := fp.s.Term()
+	if lp.s.Term() > hbTerm {
+		hbTerm = lp.s.Term()
+	}
+	hb := wire.Message{Type: wire.Heartbeat, From: l, To: f, Term: hbTerm, Commit: lp.s.CommitIndex()}
+	c.exec(fp, fp.s.Step(hb))
+	if fp.s.LeaderID() != l {
+		t.Fatalf("follower did not relearn leader: %d", fp.s.LeaderID())
+	}
+	fwd := fp.s.Step(wire.Message{Type: wire.ReadIndex, From: f, To: f, Term: hbTerm, Hint: 555})
 	foundFwd := false
 	for _, e := range fwd {
 		if e.Kind == EffectSend && e.Msg.Type == wire.ReadIndex && e.To == l && e.Msg.Hint == 555 {
@@ -175,8 +206,8 @@ func TestReadIndex(t *testing.T) {
 		t.Fatalf("follower did not forward ReadIndex: %v", fwd)
 	}
 	// leader receives forwarded read; simulate one majority ack manually
-	c.exec(lp, lp.s.Step(wire.Message{Type: wire.ReadIndex, From: f, To: l, Term: lp.s.Term(), Hint: 555}))
-	ack := wire.Message{Type: wire.HeartbeatResp, From: fs[1], To: l, Term: lp.s.Term(), Hint: 555}
+	c.exec(lp, lp.s.Step(wire.Message{Type: wire.ReadIndex, From: f, To: l, Term: hbTerm, Hint: 555}))
+	ack := wire.Message{Type: wire.HeartbeatResp, From: fs[1], To: l, Term: hbTerm, Hint: 555}
 	respEffs := lp.s.Step(ack)
 	c.exec(lp, respEffs)
 	var rresp *Effect

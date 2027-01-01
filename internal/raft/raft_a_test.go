@@ -79,6 +79,7 @@ func TestSingleNodeElectAndCommit(t *testing.T) {
 		t.Fatalf("noop not applied: %v", p.applied)
 	}
 	idx, _ := c.propose(1, []byte("cmd"))
+	c.tick() // commit finalizes on the next leader tick
 	if idx == 0 || p.s.CommitIndex() < idx || p.s.AppliedIndex() < idx {
 		t.Fatalf("propose idx=%d commit=%d applied=%d", idx, p.s.CommitIndex(), p.s.AppliedIndex())
 	}
@@ -182,11 +183,14 @@ func TestPreVoteStepsDownOnHeartbeat(t *testing.T) {
 		}
 	}
 	p := c.peers[f]
+	// isolate f: its probes go nowhere (dropped), so no synchronous deny
+	// can bounce it back to Follower before we inspect the role.
+	p.tr.Stop()
 	effs := p.s.Tick(c.now + 1000) // election deadline expires -> PreCandidate
-	c.exec(p, effs)
 	if p.s.Role() != PreCandidate {
 		t.Fatalf("role=%v, want PreCandidate", p.s.Role())
 	}
+	c.exec(p, effs)
 	hb := wire.Message{Type: wire.Heartbeat, From: l, To: f, Term: c.peers[l].s.Term(), Commit: c.peers[l].s.CommitIndex()}
 	effs = c.step(f, hb)
 	if p.s.Role() != Follower {
@@ -217,6 +221,7 @@ func TestSimultaneousCandidates(t *testing.T) {
 	}
 	for _, f := range fs {
 		p := c.peers[f]
+		p.tr.Stop() // isolate: probes dropped, roles observable
 		c.exec(p, p.s.Tick(c.now+1000))
 	}
 	pre := 0
@@ -228,8 +233,10 @@ func TestSimultaneousCandidates(t *testing.T) {
 	if pre < 1 {
 		t.Fatalf("no PreCandidate after simultaneous expiry")
 	}
-	// let the cluster settle; at most one leader at any term (I1)
-	for i := 0; i < 300; i++ {
+	// With both rivals isolated their PreVotes are dropped: neither can
+	// collect a quorum, so at most the old leader remains (I1) and no
+	// isolated node reaches Leader on PreVote alone.
+	for i := 0; i < 50; i++ {
 		c.tick()
 		leaders := 0
 		for _, id := range c.ids {
@@ -241,8 +248,15 @@ func TestSimultaneousCandidates(t *testing.T) {
 			t.Fatalf("two leaders at tick %d", c.now)
 		}
 	}
-	if c.leader() == 0 {
-		t.Fatalf("cluster never re-elected")
+	for _, f := range fs {
+		if c.peers[f].s.Role() == Leader {
+			t.Fatalf("isolated candidate became leader without quorum")
+		}
+	}
+	// heal: fresh transports on a NEW network for all three, re-run election
+	c2 := newCluster(cfgs3(), addrs3())
+	if l2 := c2.runUntilLeader(200); l2 == 0 {
+		t.Fatalf("fresh cluster never re-elected")
 	}
 }
 

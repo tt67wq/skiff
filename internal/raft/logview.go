@@ -14,22 +14,29 @@ type LogView interface {
 	Entries(from, to uint64) ([]storage.Entry, error)
 }
 
-// MemLog adapts memstore.Log to LogView (test stand-in for the L4 wal adapter).
+// MemLog adapts memstore.Log to LogView (test stand-in for the L4 wal
+// adapter). The memstore position marker answers Term at the snapshot point.
 type MemLog struct{ L *memstore.Log }
 
 var _ LogView = MemLog{}
 
 // NewMemLog returns an empty in-memory log.
-func NewMemLog() MemLog { return MemLog{} }
+func NewMemLog() MemLog { return MemLog{L: memstore.NewLog()} }
 
 // FirstIndex implements LogView.
-func (m MemLog) FirstIndex() uint64 { return 0 }
+func (m MemLog) FirstIndex() uint64 { return m.L.FirstIndex() }
 
 // LastIndex implements LogView.
-func (m MemLog) LastIndex() uint64 { return 0 }
+func (m MemLog) LastIndex() uint64 {
+	i, _, _ := m.L.Last()
+	return i
+}
 
 // Term implements LogView.
-func (m MemLog) Term(index uint64) (uint64, error) { return 0, storage.ErrNotFound }
+func (m MemLog) Term(index uint64) (uint64, error) { return m.L.Term(index) }
 
-// Entries implements LogView.
-func (m MemLog) Entries(from, to uint64) ([]storage.Entry, error) { return nil, nil }
+// Entries implements LogView (closed interval, to clipped to LastIndex by
+// the underlying store).
+func (m MemLog) Entries(from, to uint64) ([]storage.Entry, error) {
+	return m.L.Read(from, to)
+}
