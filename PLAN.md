@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v11 · 2026-12-31 · 待确认项见 §11
+> 状态：v21 · 2027-01-01 · 待确认项见 §11
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -93,13 +93,6 @@ type StateMachine interface {
 | L2 传输 `internal/wire` `internal/transport` | ✅ 2026-12-31 | `docs/L2.md` |
 | L3 Raft 核心 `internal/raft` | 📝 设计定稿（未实现）2026-12-31 | `docs/L3.md` |
 
-### L2 消息与传输层 — `internal/wire` `internal/transport`（~1000 行，细节见 `docs/L2.md`）
-
-- 职责：12 种消息（含 PreVote 两种）的手写编解码、TCP 长连接与重连、发送队列与批量、
-  `MemTransport`（L3 集群测试用）与 `FaultTransport`（丢包/延迟/重排/分区）。
-- 接口：`Transport{Start(onMsg); Send(clusterID, to, msgs) error; Stop()}`；`Send` 永不阻塞，满了丢弃（raft 会重试）。
-- DoD：往返编解码全过；TCP 回环 + 自动重连；5% 丢包下 `Send` 不阻塞；`-race` 干净。
-
 ### L3 Raft 核心层 — `internal/raft`（~1800 行，**纯逻辑**）
 
 - 职责：term / votedFor / 角色、**PreVote 预投票**、日志内存索引、复制进度 tracker、选举与心跳、
@@ -111,8 +104,8 @@ type StateMachine interface {
   func (s *State) Tick(now uint64) []Effect
   func (s *State) Step(msg Message) []Effect
   ```
-  `Effect` 是「意图」：`Send(to,msg)` / `Persist(entries, hardState)` / `TruncateAfter(i)` /
-  `Commit(i)` / `Apply(i, entries)` / `TakeSnapshot(i)` / `CompactBefore(i)` / `Reset(snapshot)`（C5 增补）。真正的 IO 由 L4 执行。
+  `Effect` 是「意图」（9 种：`Send`/`Persist`/`TruncateAfter`/`Commit`/`Apply`/`TakeSnapshot`/
+  `CompactBefore`/`Reset`/`ReadyToRead`，签名见 `docs/L3.md` §1.3）。真正的 IO 由 L4 执行。
 - DoD：本层用**内存假 transport** 就能跑起 3 节点集群并完成选主 + 复制；
   不变量检查全过（同 term 最多一个 leader、index-term 唯一、已提交不丢、apply 单调无空洞）；
   **PreVote 用例**：落后节点（term 落后、日志落后）发起预投票被拒，term 不涨、leader 不被打断。
@@ -181,14 +174,14 @@ type StateMachine interface {
 |---|---|---|---|
 | P0 | L0 | 编解码 / 帧 / 原子写单测通过 ✅ 2026-12-30 | 0.5 周 |
 | P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 ✅ 2026-12-30 | 1 周 |
-| P2 | L2 | TCP 传输回环、重连、丢包注入通过 | 1 周 |
+| P2 | L2 | TCP 传输回环、重连、丢包注入通过 ✅ 2026-12-31 | 1 周 |
 | P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
 | P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-剩余约 8.5 周（单人）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
+剩余约 7 周（单人，P3–P7）。**P3 是第一个真正的里程碑**：此时算法已被证明可用，之后全是接 IO。
 
 ## 7. 已完成记录
 
@@ -205,6 +198,7 @@ type StateMachine interface {
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
 - 基准（M4 Pro / APFS）：`Append` 1 条 + fsync ≈ 4.9 ms；100 条 + fsync ≈ 4.2 ms（每条 42 µs）。
 - 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
+- L2（`internal/wire` + `internal/transport`，含 `mem` / `fault`）：DoD 全过（`docs/L2.md` §8），`go test ./... -race` 全绿（合入 `e525857`）。
 
 ## 8. 测试策略
 
@@ -239,75 +233,41 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 | L5 会话/读 | client, internal/rsm/session* | 保留语义，实现简化 |
 | L6 宿主 | nodehost.go | 找回来只留必要方法 |
 
-## 11. 待确认
+## 11. 待确认与已定记录
 
 - [ ] 数据规模：单 group 日志量级、快照大小（决定 WAL 分段大小与快照方式）
 - [ ] 是否需要 TLS / 多数据中心
 - [ ] P3 之前是否引入「状态机 + 校验」的可视化/调试工具
 
-### 11.1 L3 待决（2026-12-31 记，等拍板后才开始 L3）
+### 11.1 L3 待决 —— 已全部拍板（2026-12-31）
 
-来源：L3 设计草案 `hold/l3-draft`（`c2ab9ad`，482 行，未进 main）§9 + T-16R 评审（`5225933`，`reviews/T-16-review.md`）。草案文件：`git show hold/l3-draft:docs/L3.md`。「倾向」= 文档建议，未拍板前按待确认处理。
+来源：L3 草案 `hold/l3-draft`（`c2ab9ad`）+ T-16R 评审（`skiff-fx1` @ `5225933`）。
+**C1–C5、CR-1..CR-5、P2-1..P2-4 共 14 条全部已定**——逐条依据见 `docs/L3.md` §9 溯源表，
+`Hint` 语义见 `docs/L2.md` §3.3。速查：
 
-**A. 草案待确认（C1–C5）**
+| # | 结论一行 |
+|---|---|
+| C1 / P2-1 | ReadIndex 复用 `Hint` 装 ctx（随机非零 uint64，deadline 归 L5 不上 wire）；`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显、`ReadIndexResp.Hint` 回**请求自己的** ctx（dragonboat 回确认轮的 `m.Hint`，别学）；ctx 回显即轮次锚点，`reads map[ctx]*readStatus`，只认 `reads[Hint]` 命中的 resp |
+| C2 | AddNode 不设追平守卫：立即 `match=0, next=lastIndex+1` 进 quorum，靠正常复制/快照追平；不加 observer/learner；一次一个成员变更、被移除节点不得加回 |
+| C3 | PreVote 恒开，`Config` 无开关 |
+| C4 | D5 = 无副作用、无时钟、无 goroutine；允许只读 `LogView` 查询（`FirstIndex/LastIndex/Term/Entries`） |
+| C5 / P2-4 | 增补 `EffectReset`，必带 `Snapshot`（Meta+Data）；L4 序 `RecoverFromSnapshot → LogStore.Reset → 持久化 commitIndex → Send(InstallSnapshotResp)`，恢复失败 fail-stop |
+| CR-1 | Seed 每节点独立：`hash(clusterID, nodeID, 启动盐)`，不得全集群同值；State 内 splitmix64 种子 = `cfg.Seed ^ id` |
+| CR-2 | `now` = tick 计数、起点 0、与 ElectionTick/HeartbeatTick 同单位；允许跳变（到期事件一次触发，不补发）；回退忽略该次 Tick |
+| CR-3 | StaleRead 不走 L3（L4/L5 直接读本地 appliedIndex） |
+| CR-4 | 一次返回至多一个 `Persist` |
+| CR-5 | `ClusterID` 由 L4 发送前填，State 不持有 |
+| P2-2 | `next = max(Hint+1, match+1, snapMeta.Index+1)`，I5 补断言 |
+| P2-3 | 删 `Progress.recentActive`；PreVote 判活用 follower 自身 `now < electionDeadline` |
 
-| 编号 | 问题 | 倾向 | 阻塞 |
-|---|---|---|---|
-| C1 | ReadIndex 请求关联 ID / 心跳轮次没字段可带（`wire.Message` 无通用 context） | **已定（2026-12-31，参照 dragonboat）**：复用 `Hint` 装 ctx，**不加字段、不改 L2 编码**。ctx = 每次读请求新生成的随机非零 `uint64`（deadline 归 L5，不上 wire）。语义：`ReadIndex.Hint = ctx`；leader 记 `readStatus{index, ctx, acks}`；`Heartbeat.Hint = 待确认读的 ctx`；`HeartbeatResp.Hint` 原样回显；`ReadIndexResp{LogIndex, Hint = s.ctx}`（回**请求自己的** ctx——dragonboat `handleReadIndexLeaderConfirmation` 回的是确认那轮心跳的 `m.Hint`，多 ctx 被一次 confirm 放行时老请求会收错 ctx，别学）；follower 转发 `ReadIndex` 时原样带 Hint。写进 `docs/L2.md` §3.3（Hint 在 4 种消息里的含义）与 L3 §3.5。dragonboat 参照：`raftpb.SystemCtx{Low,High}` 拆进 `Message.Hint/HintHigh`（`request.go` `pendingReadIndex.genCtx`、`internal/raft/readindex.go`、`raft.go` `handleLeaderReadIndex`/`handleHeartbeatMessage`/`handleLeaderHeartbeatResp`） | §1.4 / §3.5 定稿与 L5 对接 |
-| C2 | AddNode 要不要要求新节点先追平 | **已定（2026-12-31，不设守卫）**：AddNode 立即生效——leader 应用后 `setRemote(new, match=0, next=lastIndex+1)`，新节点立刻进 quorum，靠正常复制/`InstallSnapshot` 追平；**不做追平守卫、不加 observer/learner 角色**（`match >= lastIndex - CatchUpEntries` 的守卫行不通：非成员收不到复制，match 永远是 0）。参照 dragonboat 默认行为（`internal/raft/raft.go` `addNode`；它另有 observer 角色走「先观察者追平再转正」，skiff 首版不做）。风险与运维注记写进 L3 §3.7 / §6：追平慢或不可达的新节点会立即拉高 quorum、降可用性；调用方应先确保新节点已启动可达再 Add。一次只允许一个 pending 成员变更、被移除节点不得加回 | §3.7 Add 路径与成员变更用例 |
-| C3 | PreVote 要不要 Config 开关 | **已定（2026-12-31）**：恒开，无开关（`Config` 无 PreVote 字段）；混合开关的集群行为未定义、测试矩阵翻倍。写进 L3 修订稿 §1.2/§6 | §1.2 Config 字段 / NewState 签名 |
-| C4 | D5「不碰 IO」字面界定 | **已定（2026-12-31，按倾向 (a)）**：D5 修订为「**无副作用、无时钟、无 goroutine；允许对 L4 拥有的状态做只读查询**」。L3 持只读 `LogView` 接口（`FirstIndex/LastIndex/Term/Entries`），L4 用 wal 包适配器注入（`Term`→`LogStore.Term`、`Entries`→`LogStore.Read`、快照点 term 由 wal position 记录回答），测试用内存实现；**日志的一切修改只经 Effect 发生**。拒绝 (b)：Step 要查哪些 index 取决于消息内容，L4 预灌等于复刻 L3 判断逻辑。参照 dragonboat 的只读 `Log` 接口 / etcd/raft `Storage` 同构 | §2.2 边界定稿（§3.3 Hint 扫描、§3.2 日志新旧比较照草案写） |
-| C5 | Effect 名单缺 `Reset`（InstallSnapshot 覆盖本地日志需要） | **已定（2026-12-31，按 (a)）**：增补 `EffectReset`（PLAN §3 L3 Effect 名单与修订稿 §1.3 同步）；`EffectReset` 必带快照（见 P2-4）。拒绝 (b)：`TruncateAfter(0)` 表达不了快照点 term。L1 `LogStore.Reset(index, term)` 已就绪（先写 position 标记 fsync 再删旧段） | §1.3 Effect 定稿与 §3.4 InstallSnapshot 路径 |
-
-**B. 评审新增待确认（CR-1..CR-5）**
-
-| 编号 | 问题 | 倾向 |
-|---|---|---|
-| CR-1 | 选举随机化 Seed 来源；全集群同值时 `Seed^id` 首输出可能相关 | **已定（2026-12-31）**：每节点独立 Seed，L4 用 `hash(clusterID, nodeID, 启动盐)` 派生；文档写死「不得全集群同值」；State 内 splitmix64 状态 = `cfg.Seed ^ id`；测试用固定 Seed |
-| CR-2 | `Tick(now)` 的 now 单位/起点/跳变；ElectionTick 与 HeartbeatTick 是否同单位 | **已定（2026-12-31）**：now = tick 计数（整数）、起点 0、两者同单位；允许跳变（一次前进多个 tick）——到期事件一次性触发、不按跳过量补发，deadline 重设一律基于 now；now 回退视为调用方 bug，该次 Tick 忽略 |
-| CR-3 | StaleRead 走不走 L3 | **已定（2026-12-31）**：不走，L4/L5 直接读本地 appliedIndex 上的状态，不经 L3、不发消息 |
-| CR-4 | 同一次返回里多个 `Persist` 的合并规则（L4 要攒批 fsync） | **已定（2026-12-31）**：约定一次返回至多一个 `Persist`（写进 L3 修订稿 §1.3 次序约定），L4 每批只做一次 fsync |
-| CR-5 | `ClusterID` 谁填（L3 State 无 clusterID 字段） | **已定（2026-12-31）**：L4 发送前统一填（写进 `EffectSend` 注释）；State 不持有 clusterID |
-
-**C. 4 条 P2（照草案原文写码会写错，派实现前先出修订稿）**
-
-| 编号 | 问题 | 修法 |
-|---|---|---|
-| P2-1 | ReadIndex 的 acks 无轮次锚点（旧 resp 也算数 → 被废黜 leader 可能用旧 ack 凑多数，线性一致性窗口） | **已定（2026-12-31，同 C1 机制）**：ctx 回显当轮次锚点，不加水水位/轮次号。`readIndex.pending` 用 `map[ctx]*readStatus`；只计 `HeartbeatResp{Hint == 该 ctx}` 的 ack；旧轮 resp 带旧 ctx 或 0 → pending 查不到 → 不计；放行后从 pending 删；退位清空 pending。dragonboat `internal/raft/readindex.go` `confirm(ctx, from, quorum)` 同构 |
-| P2-2 | `Hint` 回退守卫不足（过期拒绝能把 next 拉回 match 以下）；首句公式与后文不一致 | **已定（2026-12-31）**：统一 `next = max(Hint+1, match+1, snapMeta.Index+1)`，删含混公式；I5 补断言 `next >= match+1`、`next >= snapMeta.Index+1`（写进修订稿 §3.3/§5） |
-| P2-3 | `recentActive` 语义未定义（谁置/何时清/判活用啥） | **已定（2026-12-31，首版删掉）**：`Progress` 不要 `recentActive` 字段；leader 不因失联主动退位（§6）；PreVote 的「leader 还活着」判据是 follower 自己的 `now < electionDeadline`（收合法心跳/AppendEntries 重设） |
-| P2-4 | `EffectReset` 不带快照 Meta/Data，L4 没法「先装快照再 Reset」 | **已定（2026-12-31，随 C5 一并进修订稿）**：`Effect` 加 `Snapshot *wire.Snapshot`（Meta+Data 必填，仅 EffectReset 用）；`EffectReset` 的 `Index/Term` = 快照点、`Snapshot` 必非 nil。L4 执行序写死：**`RecoverFromSnapshot(Snapshot.Data)` → `LogStore.Reset(Index, Term)` → commitIndex = Index 并持久化 → `Send(InstallSnapshotResp)`**（状态机恢复失败 fail-stop，不得 Reset）。修订稿 §1.3 Effect 注释 + §3.4 第 3 点按此写 |
-
-**D. 还挂着的老 ISSUE（open，动前不改）**
-
-| ISSUE | 内容 | 严重度 |
-|---|---|---|
-| 3 | Append 批内失败留下部分写入，失败语义未定义（L1） | medium |
-| 4 | D12「os 只允许在 fileutil」与实现不符（L1） | medium |
-| 5 | `storage.ErrCorrupt` 从未被返回（L1） | medium |
-| 21 | `CompactBefore` 把 boundary 钳到 lastIndex（L1） | medium |
-| 37 | L0 API 表达力缺口（low） | low |
-
-**E. 拍板后的建议顺序**：① 定 A/B → 草案修订版（收 P2-1..4 + C/CR 结论）落进 main 并评审 → ② L3 实现 TDD 红→绿（纯函数 `State`/`Effect` + 内存 3 节点选主/复制 + 不变量）→ ③ D 的 5 条老 ISSUE 是否在 L3 前清掉。
+老 ISSUE 仍 open（D 组，动前不改）：ISSUE-3（Append 批内失败语义）、ISSUE-4（D12 与实现不符）、
+ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 boundary）、ISSUE-37（L0 API 缺口）。
+顺序：① L3 文档评审 T-27 → ② L3 实现 TDD 红→绿 → ③ 上述老 ISSUE 是否 L3 前清。
 
 ## 12. 变更记录
 
-- 2026-12-30 v0–v2：初稿、改为自下而上分层 L0–L7、展开 L0 明细
-- 2026-12-30 v3：L0 细节落盘 `docs/L0.md`；砍掉 clock 包（tick 通道注入）
-- 2026-12-30 v4：L0 已实现（codec + fileutil），P0 完成
-- 2026-12-30 v5：新增 D12（不做 VFS）
-- 2026-12-30 v6：L1 细节落盘 `docs/L1.md`；Append/Sync 拆分；磁盘布局每节点一目录
-- 2026-12-30 v7：L1 已实现（storage/wal/snapshot/meta/memstore），P1 完成
-- 2026-12-30 v8：**瘦身**：L0/L1 详情移出 §3 只留一行、§8 测试策略压成一段；新增 §7 已完成记录；补 D13（不做时钟抽象）；风险表加「自写 WAL」
-- 2026-12-30 v9：PreVote 纳入第一期（D14）：L2 加两种消息，L3 加预投票
-- 2026-12-30 v10：L2 细节落盘 `docs/L2.md`（12 种消息、PreVote 两种、MemTransport/FaultTransport）
-- 2026-12-31 v11：评审报告不入库（`reviews/` 从 main 清理，只留 worker 分支）；`issues/ISSUE-1..38` 承接 L0/L1 评审发现
-- 2026-12-31 v12：L2 完成（wire + transport TCP + mem + fault；T-18..T-24）；L3 设计草案（`hold/l3-draft`，482 行）待 C1..C5/CR-1..5 拍板后落盘
-- 2026-12-31 v13：§11.1 记录 L3 待决清单（C1–C5、CR-1..5、P2-1..4、老 ISSUE 3/4/5/21/37），拍板后才开始 L3
-- 2026-12-31 v14：wire 协议加版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本内只许在消息尾部追加字段，不兼容改动必须升版本）+ hello 帧带版本（不符 `wire.ErrVersion` 拒连）；`docs/L2.md` §3.1/§3.2/§5.1/§9 同步
-- 2026-12-31 v15：磁盘格式加版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 帧头部 `uvarint FormatVersion=1`，不符返 `storage.ErrVersion`（快照 `List`/`Open` 上抛不跳过）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
-- 2026-12-31 v16：§11.1 拍板 C1 与 P2-1——ReadIndex 复用 `Hint` 装 ctx（不加字段、不改 L2 编码），`Heartbeat.Hint` 带 ctx、`HeartbeatResp.Hint` 回显，ctx 回显即轮次锚点（参照 dragonboat，回包必须回请求自己的 ctx）
-- 2026-12-31 v17：§11.1 拍板 C2——AddNode 不设追平守卫，立即给投票权，靠正常复制/快照追平（同 dragonboat 默认，不加 observer/learner 角色）
-- 2026-12-31 v18：§11.1 拍板 C4——D5 界定为「无副作用、无时钟、无 goroutine；允许经只读 LogView 做只读查询」，D5 决策表与 §3 L3 描述同步
-- 2026-12-31 v19：§11.1 拍板 C5（增补 `EffectReset`）与 P2-4（`EffectReset` 必带 `Snapshot` Meta+Data，L4 执行序 RecoverFromSnapshot → Reset → Commit → Send）；§3 L3 Effect 名单同步
-- 2026-12-31 v20：§11.1 拍板余下全部 C3 / CR-1..5 / P2-2 / P2-3；L3 修订稿落盘 `docs/L3.md`（进 main）；`docs/L2.md` §3.3 补 `Hint` 在 Heartbeat/ReadIndex 四种消息里的语义（C1）
+- 2026-12-30 v0–v13：初稿 → 自下而上分层 L0–L7；L0（codec+fileutil）、L1（storage/wal/snapshot/meta/memstore）、L2（wire+transport）依次完成；决策：v5 D12 不做 VFS、v8 首次瘦身（已完成层只留一行 + 新增 §7）、v9/D14 纳入 PreVote、v11 评审不入库（`reviews/` 只留 worker 分支，`issues/ISSUE-1..38`）、v12 L3 草案 `hold/l3-draft`、v13 §11.1 记 L3 待决清单
+- 2026-12-31 v14：wire 协议版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本只许尾部追加字段）；hello 帧带版本，不符 `wire.ErrVersion` 拒连；`docs/L2.md` 同步
+- 2026-12-31 v15：磁盘格式版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 头 `uvarint FormatVersion=1` → `storage.ErrVersion`（快照 `List`/`Open` 上抛）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
+- 2026-12-31 v16–v20：§11.1 C1–C5/CR-1..5/P2-1..4 全部拍板；L3 修订稿落盘 `docs/L3.md`（`5c0f293`，`3756604` 订正 ReadIndex 入口与放行分支）；`docs/L2.md` §3.3 补 `Hint` 四种消息语义
+- 2027-01-01 v21：**二次瘦身**：§11.1 的 14 条长表压成速查表（详版在 `docs/L3.md` §9）；§3 删已完成的 L2 小节、Effect 名单改指 `docs/L3.md` §1.3；§7 补 L2 一行；§6 标 P2 完成、剩余工期订正；§12 旧条目压缩；头条状态行订正 v11 → v21；派 T-27（fx1 审 `docs/L3.md`）
