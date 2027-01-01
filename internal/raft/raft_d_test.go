@@ -95,6 +95,79 @@ func TestCommittedPrefixNotTruncated(t *testing.T) {
 	if idx == 0 || c.peers[f].s.AppliedIndex() < idx {
 		t.Fatalf("normal replication broken after reject: idx=%d applied=%d", idx, c.peers[f].s.AppliedIndex())
 	}
+	// T-30P (mutant m2): the guard's Hint must be commitIndex, NOT
+	// LastIndex — distinguishable only when the victim holds an
+	// UNCOMMITTED TAIL. 4 voters (quorum 3): stop two followers, propose
+	// on the leader -> the remaining follower receives entries that can
+	// never reach quorum, so its LastIndex > commitIndex.
+	cfgs4 := make(map[uint64]Config)
+	addrs4 := make(map[uint64]string)
+	for id := uint64(1); id <= 4; id++ {
+		cfgs4[id] = baseCfg(id)
+		addrs4[id] = "n" + string(rune('0'+id))
+	}
+	c2 := newCluster(cfgs4, addrs4)
+	l4 := c2.runUntilLeader(200)
+	if l4 == 0 {
+		t.Fatal("no leader (4-node)")
+	}
+	var target uint64
+	for _, id := range c2.ids {
+		if id == l4 {
+			continue
+		}
+		if target == 0 {
+			target = id // keeps receiving
+		} else {
+			c2.peers[id].tr.Stop() // cut: quorum 3 unreachable
+		}
+	}
+	c2.propose(l4, []byte("u1"))
+	c2.propose(l4, []byte("u2"))
+	for i := 0; i < 10; i++ {
+		c2.tick()
+	}
+	tp := c2.peers[target]
+	tc, tl := tp.s.CommitIndex(), tp.view.LastIndex()
+	if tc == 0 || tl <= tc {
+		t.Fatalf("setup: no uncommitted tail: commit=%d last=%d", tc, tl)
+	}
+	// attack exactly at the committed boundary: prev = tc-1 matches, the
+	// conflicting entry sits at e.Index == tc (<= commitIndex).
+	pt, _ := tp.view.Term(tc - 1)
+	attack := wire.Message{Type: wire.AppendEntries, From: 9, To: target,
+		Term: tp.s.Term() + 5, LogTerm: pt, LogIndex: tc - 1, Commit: 0,
+		Entries: []storage.Entry{{Index: tc, Term: tp.s.Term() + 5, Data: []byte("EVIL")}}}
+	bTerm, _ := tp.view.Term(tc)
+	effs2 := tp.s.Step(attack)
+	var resp2 *wire.Message
+	for _, e := range effs2 {
+		switch e.Kind {
+		case EffectTruncateAfter, EffectPersist, EffectCommit, EffectApply, EffectReset:
+			t.Fatalf("boundary attack produced side effect: kind=%d", e.Kind)
+		case EffectSend:
+			if e.Msg.Type == wire.AppendEntriesResp {
+				m := e.Msg
+				resp2 = &m
+			}
+		}
+	}
+	if resp2 == nil || !resp2.Reject {
+		t.Fatalf("boundary attack not rejected: %+v", resp2)
+	}
+	if resp2.Term != attack.Term {
+		t.Fatalf("boundary reject Term=%d, want echo %d", resp2.Term, attack.Term)
+	}
+	// THE m2-killing assertion: Hint pins commitIndex while the log is longer.
+	if resp2.Hint != tc {
+		t.Fatalf("guard Hint=%d, want commitIndex=%d (LastIndex=%d)", resp2.Hint, tc, tl)
+	}
+	if tm, _ := tp.view.Term(tc); tm != bTerm {
+		t.Fatalf("boundary entry term changed: %d -> %d", bTerm, tm)
+	}
+	if tp.s.CommitIndex() != tc || tp.view.LastIndex() != tl {
+		t.Fatalf("boundary attack mutated state: commit=%d last=%d", tp.s.CommitIndex(), tp.view.LastIndex())
+	}
 }
 
 // T-30 / ISSUE-46 (A-2): a committed ConfigChange must not be rolled back
