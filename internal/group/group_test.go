@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -127,6 +128,69 @@ func TestEffectOrder(t *testing.T) {
 		t.Fatalf("Send before Sync: %v", *ev)
 	}
 	_ = metaAt
+	// T-33 / ISSUE-52 P3-b: direct unit pin for mergePersists HardState rules
+	// (docs/L4.md §3.2 step 4): Commit from FIRST, Term/Vote from LAST,
+	// Entries concatenated in order, other fields keep ps[0]. Hand-built
+	// effects, no Raft timing involved — kills m1 (Commit-from-last) deterministically.
+	t.Run("mergePersistsHardState", func(t *testing.T) {
+		mk := func(term, vote, commit, idx uint64, data string) raft.Effect {
+			return raft.Effect{
+				Kind:      raft.EffectPersist,
+				HardState: storage.HardState{Term: term, Vote: vote, Commit: commit},
+				Entries: []storage.Entry{{
+					Index: idx, Term: term, Type: storage.EntryNormal, Data: []byte(data),
+				}},
+			}
+		}
+		ps := []raft.Effect{
+			mk(3, 1, 9, 10, "a=1"),
+			mk(4, 2, 10, 11, "b=2"),
+			mk(5, 7, 11, 12, "c=3"),
+		}
+		// non-HardState/Entries fields on ps[0] must survive the merge verbatim
+		ps[0].To = 42
+		ps[0].Index = 77
+		ps[0].Term = 3
+		ps[0].Ctx = 99
+		ps[0].Meta = storage.SnapshotMeta{Index: 5, Term: 2}
+		merged := mergePersists(ps)
+		if merged.HardState.Commit != ps[0].HardState.Commit {
+			t.Fatalf("merged.HardState.Commit = %d, want first %d (Commit-from-last outruns unsynced entries)",
+				merged.HardState.Commit, ps[0].HardState.Commit)
+		}
+		last := ps[len(ps)-1]
+		if merged.HardState.Term != last.HardState.Term {
+			t.Fatalf("merged.HardState.Term = %d, want last %d", merged.HardState.Term, last.HardState.Term)
+		}
+		if merged.HardState.Vote != last.HardState.Vote {
+			t.Fatalf("merged.HardState.Vote = %d, want last %d", merged.HardState.Vote, last.HardState.Vote)
+		}
+		var want []storage.Entry
+		for _, p := range ps {
+			want = append(want, p.Entries...)
+		}
+		if len(merged.Entries) != len(want) {
+			t.Fatalf("merged.Entries len = %d, want %d", len(merged.Entries), len(want))
+		}
+		for i := range want {
+			got := merged.Entries[i]
+			if got.Index != want[i].Index || got.Term != want[i].Term ||
+				got.Type != want[i].Type || !bytes.Equal(got.Data, want[i].Data) {
+				t.Fatalf("merged.Entries[%d] = %+v, want %+v (order-preserving concat)", i, got, want[i])
+			}
+		}
+		if merged.Kind != ps[0].Kind {
+			t.Fatalf("merged.Kind = %v, want ps[0] %v", merged.Kind, ps[0].Kind)
+		}
+		if merged.To != ps[0].To || merged.Index != ps[0].Index || merged.Term != ps[0].Term ||
+			merged.Ctx != ps[0].Ctx {
+			t.Fatalf("merged non-HardState fields drifted from ps[0]: %+v vs %+v", merged, ps[0])
+		}
+		if !reflect.DeepEqual(merged.Meta, ps[0].Meta) || !reflect.DeepEqual(merged.Msg, ps[0].Msg) ||
+			merged.Snapshot != ps[0].Snapshot {
+			t.Fatalf("merged Meta/Msg/Snapshot drifted from ps[0]")
+		}
+	})
 	// G4: ClusterID filled
 	for _, b := range fs.all() {
 		for _, m := range b {
