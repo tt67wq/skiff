@@ -3,6 +3,7 @@ package raft
 import (
 	"testing"
 
+	"github.com/tt67wq/skiff/internal/codec"
 	"github.com/tt67wq/skiff/internal/storage"
 	"github.com/tt67wq/skiff/internal/wire"
 )
@@ -327,4 +328,68 @@ func TestRemoveSelfSelfVoteExcluded(t *testing.T) {
 	}
 	lp.s.CancelReadIndex(7001)
 	lp.s.CancelReadIndex(7002)
+}
+
+// T-30P2 / P3-3: a node removed from voters at APPEND time (config entry
+// uncommitted, so removed==false) must never campaign — self-vote would
+// pad the new-config quorum (same shape as A-3). dragonboat guards this
+// with !selfRemoved() in nonLeaderTick (raft.go:594).
+func TestNonVoterFollowerDoesNotCampaign(t *testing.T) {
+	c := newCluster(cfgs3(), addrs3())
+	l := c.runUntilLeader(200)
+	if l == 0 {
+		t.Fatal("no leader")
+	}
+	// settle the noop so leader commit is stable, then isolate node 3
+	// BEFORE the config proposal so the cc can never commit.
+	for i := 0; i < 5; i++ {
+		c.tick()
+	}
+	c.peers[3].tr.Stop()
+	ccIdx, _ := c.proposeCC(l, ConfigChange{Kind: CCRemoveNode, NodeID: 2})
+	if ccIdx == 0 {
+		t.Fatal("Remove 2 rejected")
+	}
+	// Remove deletes progress[2] at append, so the leader no longer ships
+	// to node 2 — deliver the cc as an IN-FLIGHT message (already on the
+	// wire when the Remove took effect), which is exactly the window.
+	lp := c.peers[l]
+	p2 := c.peers[2]
+	var ccEnc codec.Encoder
+	ccEnc.U64(uint64(CCRemoveNode))
+	ccEnc.U64(2)
+	ccEnc.PutBytes(nil)
+	prevT, _ := lp.view.Term(ccIdx - 1)
+	ccMsg := wire.Message{Type: wire.AppendEntries, From: l, To: 2,
+		Term: lp.s.Term(), LogTerm: prevT, LogIndex: ccIdx - 1, Commit: lp.s.CommitIndex(),
+		Entries: []storage.Entry{{Index: ccIdx, Term: lp.s.Term(),
+			Type: storage.EntryConfigChange, Data: append([]byte(nil), ccEnc.Bytes()...)}}}
+	c.exec(p2, p2.s.Step(ccMsg))
+	// setup: node 2 received the Remove (append-effective) but it cannot
+	// commit (quorum 2 over {1,3}, node 3 isolated).
+	if p2.s.Voters()[2] || p2.s.removed || p2.s.Role() != Follower {
+		t.Fatalf("setup: voters[2]=%v removed=%v role=%v", p2.s.Voters()[2], p2.s.removed, p2.s.Role())
+	}
+	if p2.s.CommitIndex() >= ccIdx || lp.s.CommitIndex() >= ccIdx {
+		t.Fatalf("setup: cc committed despite isolation: n2commit=%d lcommit=%d idx=%d", p2.s.CommitIndex(), lp.s.CommitIndex(), ccIdx)
+	}
+	// isolate node 2 too (no leader heartbeats reset its timer), then tick
+	// it 40 times directly: it must NOT emit any campaign message.
+	p2.tr.Stop()
+	termBefore := p2.s.Term()
+	for i := 0; i < 40; i++ {
+		effs := p2.s.Tick(c.now + uint64(i) + 1)
+		for _, e := range effs {
+			if e.Kind == EffectSend &&
+				(e.Msg.Type == wire.RequestPreVote || e.Msg.Type == wire.RequestVote) {
+				t.Fatalf("non-voter follower campaigned: type=%d at tick %d", e.Msg.Type, i)
+			}
+		}
+	}
+	if p2.s.Role() != Follower {
+		t.Fatalf("non-voter role changed: %v", p2.s.Role())
+	}
+	if p2.s.Term() != termBefore {
+		t.Fatalf("non-voter term changed: %d -> %d", termBefore, p2.s.Term())
+	}
 }
