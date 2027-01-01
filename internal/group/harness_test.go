@@ -169,9 +169,11 @@ func raftCfg(id uint64) raft.Config {
 	}
 }
 
-func startMemNode(t *testing.T, net *mem.Network, id uint64, peers map[uint64]string, dir string, rc raft.Config, sm *testSM) *testNode {
+func startMemNode(t *testing.T, net *mem.Network, id uint64, peers map[uint64]string, dir string, rc raft.Config, sm StateMachine) *testNode {
 	t.Helper()
 	if sm == nil {
+		sm = newSM()
+	} else if ts, ok := sm.(*testSM); ok && ts == nil {
 		sm = newSM()
 	}
 	ticks := make(chan struct{}, 1)
@@ -218,7 +220,11 @@ func startMemNode(t *testing.T, net *mem.Network, id uint64, peers map[uint64]st
 	if err := g.Start(); err != nil {
 		t.Fatalf("group Start: %v", err)
 	}
-	return &testNode{g: g, sm: sm, ticks: ticks, node: node, dir: dir,
+	ts, _ := sm.(*testSM)
+	if gs, ok := sm.(*gatedSM); ok {
+		ts = gs.testSM
+	}
+	return &testNode{g: g, sm: ts, ticks: ticks, node: node, dir: dir,
 		pause: pause, resume: resume}
 }
 
@@ -287,7 +293,8 @@ func primeElection(nodes []*testNode) {
 	if len(others) == 0 {
 		return // single node: its own ticks elect it
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
+	rounds := 0
 	for time.Now().Before(deadline) {
 		for _, n := range nodes {
 			if n == nil {
@@ -298,16 +305,25 @@ func primeElection(nodes []*testNode) {
 			}
 		}
 		for _, n := range others {
-			n.ticks <- struct{}{}
+			n.tickSure()
 			time.Sleep(time.Millisecond)
 		}
+		rounds++
 	}
+	// no leader yet: not fatal here — waitLeader keeps driving with its
+	// own budget; this only primes the symmetry break
+	_ = rounds
 }
 
 func waitLeader(t *testing.T, nodes []*testNode, budget int) *testNode {
 	t.Helper()
 	primeElection(nodes)
-	for i := 0; i < budget; i++ {
+	// wall-clock budget (P2-2): the old round-count budget starved under
+	// load because tickAll DROPS ticks when the cap-1 channel is full.
+	// tickSure blocks until consumed; 15s absorbs scheduler jitter.
+	deadline := time.Now().Add(15 * time.Second)
+	rounds := 0
+	for time.Now().Before(deadline) {
 		for _, n := range nodes {
 			if n == nil {
 				continue
@@ -316,9 +332,22 @@ func waitLeader(t *testing.T, nodes []*testNode, budget int) *testNode {
 				return n
 			}
 		}
-		tickAll(nodes, 1)
+		for _, n := range nodes {
+			if n != nil {
+				n.tickSure()
+			}
+		}
+		rounds++
+		time.Sleep(2 * time.Millisecond)
 	}
-	t.Fatal("no leader within budget")
+	var roles []string
+	for _, n := range nodes {
+		if n != nil {
+			st := n.g.Status()
+			roles = append(roles, fmt.Sprintf("n%d role=%d term=%d", st.NodeID, st.Role, st.Term))
+		}
+	}
+	t.Fatalf("no leader within budget: rounds=%d (budget hint %d), %v", rounds, budget, roles)
 	return nil
 }
 

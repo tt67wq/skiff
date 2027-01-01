@@ -83,6 +83,7 @@ func (g *Group) doReset(e raft.Effect) error {
 	g.hs.Commit = e.Snapshot.Meta.Index
 	if g.hs.Term < e.Snapshot.Meta.Term {
 		g.hs.Term = e.Snapshot.Meta.Term
+		g.hs.Vote = 0 // old-term ballot voided (docs v4 §3.5 step 4, P2-3)
 	}
 	if err := g.meta.Save(g.hs); err != nil {
 		return err

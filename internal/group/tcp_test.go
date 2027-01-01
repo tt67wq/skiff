@@ -120,7 +120,9 @@ func (c *tcpCluster) tick(rounds int) {
 func (c *tcpCluster) waitLeader(budget int) *tcpNode {
 	c.t.Helper()
 	primeElection(c.live())
-	for i := 0; i < budget; i++ {
+	deadline := time.Now().Add(15 * time.Second)
+	rounds := 0
+	for time.Now().Before(deadline) {
 		c.mu.Lock()
 		var lead *tcpNode
 		for _, tn := range c.nodes {
@@ -134,8 +136,9 @@ func (c *tcpCluster) waitLeader(budget int) *tcpNode {
 			return lead
 		}
 		c.tick(1)
+		rounds++
 	}
-	c.t.Fatal("no TCP leader within budget")
+	c.t.Fatalf("no TCP leader within budget: rounds=%d (budget hint %d)", rounds, budget)
 	return nil
 }
 

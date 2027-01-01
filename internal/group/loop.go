@@ -243,10 +243,15 @@ drain:
 		}
 		if req.kind == reqProposeWait {
 			if g.applied >= outs[i].idx {
-				// applied within this round (single voter): value is the
-				// last SM.Update result
+				// applied within this round (single voter): answer with
+				// THIS index's own Update result (P1-1, docs v4 §2.1)
+				val, ok := g.roundValues[outs[i].idx]
+				if !ok {
+					// non-Normal entry (noop/cc) has no SM value
+					val = nil
+				}
 				req.reply <- reqResult{index: outs[i].idx}
-				req.waitApply <- applyResult{val: g.lastValue}
+				req.waitApply <- applyResult{val: val}
 				continue
 			}
 			g.waiters[outs[i].idx] = append(g.waiters[outs[i].idx], req.waitApply)

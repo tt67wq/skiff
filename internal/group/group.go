@@ -65,7 +65,6 @@ type Status struct {
 type Stats struct {
 	ProposalRounds uint64
 	MergedRequests uint64
-	DroppedTicks   uint64
 	SendFails      uint64
 	InboxBlocks    uint64
 	OverlayHits    uint64
@@ -166,7 +165,10 @@ type Group struct {
 	removed    bool
 
 	overlayHits uint64
-	lastValue   any // value of the most recent SM.Update (same-round waits)
+	// roundValues records index -> SM.Update result for the CURRENT round
+	// (cleared at execEffects start): same-round ProposeAndWait waiters
+	// answer from their OWN index, never the round's last value (P1-1).
+	roundValues map[uint64]any
 
 	snapDataCache *wire.Snapshot // per-round InstallSnapshot data cache
 }

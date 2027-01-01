@@ -83,6 +83,7 @@ func TestInstallSnapshotReset(t *testing.T) {
 	if saveAt > resetAt {
 		t.Fatalf("snapshot save AFTER log reset: %v", *ev)
 	}
+	t.Run("resetClearsVoteOnTermRaise", resetClearsVoteOnTermRaise)
 }
 
 func TestResetCrashPoints(t *testing.T) {
@@ -250,4 +251,76 @@ func encodeSoloVoters(id uint64) []byte {
 	e.PutBytes([]byte("n1"))
 	e.U64(0)
 	return append([]byte(nil), e.Bytes()...)
+}
+
+// resetClearsVoteOnTermRaise: T-32Q / P2-3 — Reset raising hs.Term must
+// void the old-term ballot (subtest of TestInstallSnapshotReset).
+func resetClearsVoteOnTermRaise(t *testing.T) {
+	dir := t.TempDir()
+	n := singleNode(t, dir, nil, raftCfg(1))
+	tickAll([]*testNode{n}, 40)
+	proposeWait(t, n, []*testNode{n}, "rv=1")
+	// white-box: park a stale ballot + lower term in the loop's hs via a
+	// swap-style request? Simpler: drive doReset directly on the loop via
+	// a crafted InstallSnapshot message whose Meta.Term > current term.
+	curTerm := n.g.Status().Term
+	// ensure a non-zero Vote exists: the single node voted for itself
+	if n.g.hs.Vote == 0 {
+		t.Fatalf("setup: expected self-vote, hs=%+v", n.g.hs)
+	}
+	ss := openSnap(t, dir)
+	sm := newSM()
+	sm.Update([]byte("rv=1"))
+	sm.Update([]byte("pad=1"))
+	// Meta.Index must exceed commitIndex or L3 ignores the install
+	meta := storage.SnapshotMeta{Index: n.g.Status().Applied + 1, Term: curTerm + 3,
+		Config: encodeSoloVoters(1)}
+	if err := ss.Save(meta, sm.SaveSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	data := readSnapData(t, ss)
+	n.g.Deliver([]wire.Message{{
+		Type: wire.InstallSnapshot, From: 1, To: 1, Term: curTerm + 3,
+		Snapshot: &wire.Snapshot{Meta: meta, Data: data},
+	}})
+	deadline := time.Now().Add(5 * time.Second)
+	for n.g.Status().Term < curTerm+3 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if n.g.Status().Term < curTerm+3 {
+		t.Fatalf("Reset never ran: %+v", n.g.Status())
+	}
+	// persisted hs must have Term raised AND Vote cleared
+	hs, ok, err := n.g.meta.Load()
+	if err != nil || !ok {
+		t.Fatalf("meta load: %v %v", ok, err)
+	}
+	if hs.Term != curTerm+3 {
+		t.Fatalf("hs.Term=%d, want %d", hs.Term, curTerm+3)
+	}
+	if hs.Vote != 0 {
+		t.Fatalf("hs.Vote=%d after term-raising Reset, want 0 (old-term ballot must be voided)", hs.Vote)
+	}
+	n.g.Stop()
+	// restart: NewState must not see a stale ballot at the new term
+	sm2 := newSM()
+	n2 := singleNode(t, dir, sm2, raftCfg(1))
+	defer n2.g.Stop()
+	if n2.g.hs.Vote != 0 || n2.g.hs.Term != curTerm+3 {
+		t.Fatalf("restarted hs=%+v, want term=%d vote=0", n2.g.hs, curTerm+3)
+	}
+}
+
+func readSnapData(t *testing.T, ss *snapshot.Store) []byte {
+	t.Helper()
+	_, rc, ok, err := ss.Open()
+	if err != nil || !ok {
+		t.Fatalf("snap open: %v %v", ok, err)
+	}
+	data, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

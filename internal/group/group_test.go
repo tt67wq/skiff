@@ -448,7 +448,7 @@ func TestConfigChangeAndRemoveSelf(t *testing.T) {
 	// the remaining voters must elect a new leader — break their timer
 	// symmetry the same way waitLeader does
 	primeElection(alive)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		st := lead.g.Status()
 		if st.Failed != nil {
@@ -690,3 +690,122 @@ func swapSender(t *testing.T, g *Group, s Sender) {
 
 var _ = bytes.Equal
 var _ = filepath.Join
+
+// T-32Q / P1-1: same-round merged ProposeAndWait batch — each waiter must
+// get the SM.Update value of ITS OWN index, never the round's last value.
+func TestProposalRoundWaitValues(t *testing.T) {
+	dir := t.TempDir()
+	// gatedSM installed BEFORE Start (loop-only SM access, no race): it
+	// blocks only the lead-in cmd "lead=0"; everything else passes through.
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	sm := &gatedSM{testSM: newSM(), gate: gate, entered: entered, parkCmd: "lead=0"}
+	net := mem.New()
+	n := startMemNode(t, net, 1, map[uint64]string{1: "n1"}, dir, raftCfg(1), sm)
+	defer n.g.Stop()
+	tickAll([]*testNode{n}, 40)
+	if n.g.Status().Role != raft.Leader {
+		t.Fatalf("single node never led: %+v", n.g.Status())
+	}
+	// park the loop INSIDE SM.Update of a lead-in Propose: the three
+	// ProposeAndWait requests queue in reqCh while the loop is parked;
+	// after the gate opens they are drained into ONE shared proposal
+	// round — deterministic same-round merge.
+	leadDone := make(chan struct{})
+	go func() {
+		defer close(leadDone)
+		n.g.Propose([]byte("lead=0"))
+	}()
+	<-leadDone // index assigned; apply (and the gate) happens on a tick
+	// drive ticks until the loop parks inside SM.Update of the lead-in
+	parkDeadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case <-entered:
+			goto parked
+		default:
+		}
+		if time.Now().After(parkDeadline) {
+			t.Fatal("lead-in Update never reached the gate")
+		}
+		n.tickSure()
+		time.Sleep(2 * time.Millisecond)
+	}
+parked:
+	type res struct {
+		val any
+		err error
+	}
+	results := make([]res, 3)
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			v, err := n.g.ProposeAndWait(ctx, []byte(fmt.Sprintf("w%d=%d", i, i+1)))
+			results[i] = res{v, err}
+		}(i)
+	}
+	// let all three queue behind the parked round, then release
+	time.Sleep(50 * time.Millisecond)
+	close(gate)
+	// drive ticks until all waiters finish: single-voter commit finalizes
+	// on later ticks (L3 semantics), so the merged round alone is not enough
+	allDone := make(chan struct{})
+	go func() { wg.Wait(); close(allDone) }()
+	ddl := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case <-allDone:
+			goto finished
+		default:
+		}
+		if time.Now().After(ddl) {
+			t.Fatal("waiters stuck")
+		}
+		n.tickSure()
+		time.Sleep(2 * time.Millisecond)
+	}
+finished:
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("wait %d: %v", i, r.err)
+		}
+		want := fmt.Sprintf("%d", i+1)
+		if r.val != want {
+			t.Fatalf("wait %d got value %v, want its own %q (same-round batch must not answer with the last value)", i, r.val, want)
+		}
+	}
+	// the merge really happened in one round (else the test is vacuous)
+	st := n.g.Stats()
+	if st.MergedRequests < 3 {
+		t.Fatalf("requests did not merge: %+v", st)
+	}
+	// the three waits must have shared ONE round (2 rounds total: lead-in
+	// parked round + merged waits round)
+	if st.ProposalRounds != 2 {
+		t.Fatalf("waits did not share one round: %+v", st)
+	}
+}
+
+// gatedSM blocks Update of parkCmd until the gate opens (park-the-loop);
+// all other commands pass straight through.
+type gatedSM struct {
+	*testSM
+	gate    chan struct{}
+	entered chan struct{}
+	parkCmd string
+	once    sync.Once
+}
+
+func (s *gatedSM) Update(cmd []byte) (any, error) {
+	if string(cmd) == s.parkCmd {
+		s.once.Do(func() {
+			close(s.entered)
+			<-s.gate
+		})
+	}
+	return s.testSM.Update(cmd)
+}

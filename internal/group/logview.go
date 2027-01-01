@@ -84,6 +84,9 @@ func (o *overlayLog) LastIndex() uint64 {
 	return o.base.LastIndex()
 }
 
+// Term counts a hit via LastIndex() AND the direct increment below, so a
+// single overlay Term call adds 2 to hits — the counter is an approximate
+// observation (docs v4 §3.3.1), not an exact call count.
 func (o *overlayLog) Term(i uint64) (uint64, error) {
 	if len(o.added) > 0 && i >= o.from && i <= o.LastIndex() {
 		if o.hits != nil {

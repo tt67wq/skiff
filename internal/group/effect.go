@@ -16,6 +16,8 @@ func (g *Group) execEffects(effs []raft.Effect) error {
 	out := make(map[uint64][]wire.Message)
 	var order []uint64
 	g.snapDataCache = nil
+	// fresh per-round apply-value table (P1-1)
+	g.roundValues = make(map[uint64]any)
 	// Commit coalescing within one round: hs.Commit is monotone and every
 	// committed index is already synced (merged Persist ran first), so
 	// only the highest Commit needs a MetaStore.Save (G3: <= 2 per round).

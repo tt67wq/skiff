@@ -23,7 +23,10 @@ func (g *Group) doApply(e raft.Effect) error {
 			if err != nil {
 				return err
 			}
-			g.lastValue = val
+			if g.roundValues == nil {
+				g.roundValues = make(map[uint64]any)
+			}
+			g.roundValues[g.applied] = val
 		}
 		// ProposeAndWait waiters
 		if chs, ok := g.waiters[g.applied]; ok {
