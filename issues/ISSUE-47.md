@@ -1,6 +1,6 @@
 # ISSUE-47 — Remove-self 窗口期 leader 的 self 票：提交/读确认可能被多算一票
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-29 审计（skiff-fx1，报告 `99622e4`，`reviews/T-29-audit.md` A-3）
 - **来源**: 审计
 - **关联 worker / 任务**: skiff-fx1 / T-29
@@ -29,3 +29,17 @@ commit / ReadIndex 是否仅凭 leader 自票 + 另一 follower 推进。若推�
 ## 处置
 
 - 建议与 ISSUE-46 同轮：先补用例（TDD 红）证实，再按结论决定修或补文档。
+
+## 结论（T-30，2026-01-01）——证实并修复
+
+- TDD 用例 `TestRemoveSelfSelfVoteExcluded` 红树实证：Remove-self append 后隔离一个剩余 follower，
+  cc 条目仅凭 leader 自票 + 1 个 ack 就提交（`A-3 confirmed (commit): cc 3 committed with self vote + 1 ack`）→ **证实**。
+- 修复：`commit.go` 的 `maybeCommitLeader` self 项只在 `voters[s.id]` 时计入（并加 `len(matches) < quorum` 保护）；
+  `readindex.go` 的 `recordRead` self-ack 预置只在 `voters[s.id]` 时写入。
+- 同族加固（T-30P2，评审 P3-3）：`state.go` `Tick` 选举分支 `!voters[s.id]` 直接返回（非 voter 不竞选/不重发），
+  用例 `TestNonVoterFollowerDoesNotCampaign`；对照 dragonboat `nonLeaderTick` 的 `!selfRemoved()`。
+- (a) 窗口内 `Propose` 仍接受：T-30R 裁定**可接受**（新配置下仍需真实 quorum 才提交），收紧与否留后续。
+- 文档：`docs/L3.md` §3.7 dying 段已补窗口语义（self 不计票 / Propose 裁定 / 非 voter 不竞选）。
+- 链条：T-30 `d9faf3c` → T-30P `36f29c8` → T-30P2 `1d5ffec`；评审 T-30R2 pass、签核 T-30T2 pass（7/7 变异杀）。
+
+_closed by T-30（评审 T-30R2 pass + 测试签核 T-30T2 pass @ 1d5ffec）_

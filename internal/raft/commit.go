@@ -17,12 +17,22 @@ func (s *State) maybeCommitLeader() []Effect {
 	// median. O(P log P) instead of scanning every candidate index.
 	last := s.log.LastIndex()
 	matches := make([]uint64, 0, len(s.progress)+1)
-	matches = append(matches, last) // self
+	// T-30 / ISSUE-47 (A-3): in the Remove-self window (append-effective,
+	// commit pending) the dying leader is NOT a voter; counting self would
+	// relax the new-config quorum by one vote. Only count self when still
+	// a voter — behavior is unchanged while voters[s.id] holds.
+	if s.voters[s.id] {
+		matches = append(matches, last) // self
+	}
 	for _, p := range s.progress {
 		matches = append(matches, p.match)
 	}
+	q := s.quorum()
+	if len(matches) < q {
+		return nil // not enough voters to ever reach quorum
+	}
 	sortDesc(matches)
-	n := matches[s.quorum()-1]
+	n := matches[q-1]
 	if n <= s.commitIndex || n > last {
 		return nil
 	}

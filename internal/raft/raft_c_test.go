@@ -59,23 +59,28 @@ func TestMembershipChange(t *testing.T) {
 	}
 	// T-28F P1-2: truncate rollback with NO snapshot must replay from the
 	// INITIAL peer set, not the current (mutated) membership.
-	// (a) Add 4 committed, then a higher-term leader truncates the Add away
-	//     -> Voters() must NOT contain 4 (back to the initial 3).
+	// (a) Add 4 appended but UNCOMMITTED (followers isolated), then a
+	//     higher-term leader truncates the Add away -> Voters() must NOT
+	//     contain 4. T-30/ISSUE-46 made COMMITTED-prefix truncation a
+	//     reject, so the rollback scenario must use an uncommitted entry
+	//     (the guard's coverage lives in TestCommittedConfigNotRolledBack).
 	ca := newCluster(cfgs3(), addrs3())
 	la := ca.runUntilLeader(200)
 	if la == 0 {
 		t.Fatal("no leader (add-rollback)")
 	}
+	for _, id := range ca.ids {
+		if id != la {
+			ca.peers[id].tr.Stop() // Add appends on leader only, never commits
+		}
+	}
 	idxA, _ := ca.proposeCC(la, ConfigChange{Kind: CCAddNode, NodeID: 4, Addr: "n4"})
 	if idxA == 0 {
 		t.Fatal("Add 4 rejected")
 	}
-	for i := 0; i < 20; i++ {
-		ca.tick()
-	}
 	pa := ca.peers[la]
-	if !pa.s.Voters()[4] || pa.s.CommitIndex() < idxA {
-		t.Fatalf("Add 4 not committed: voters=%v commit=%d idx=%d", pa.s.Voters(), pa.s.CommitIndex(), idxA)
+	if !pa.s.Voters()[4] || pa.s.CommitIndex() >= idxA {
+		t.Fatalf("setup: Add not append-effective/uncommitted: voters=%v commit=%d idx=%d", pa.s.Voters(), pa.s.CommitIndex(), idxA)
 	}
 	// higher-term fake leader overwrites from idxA with a plain entry
 	newTerm := pa.s.Term() + 5
@@ -89,22 +94,25 @@ func TestMembershipChange(t *testing.T) {
 	if len(pa.s.Voters()) != 3 {
 		t.Fatalf("voter count after Add rollback = %d, want 3", len(pa.s.Voters()))
 	}
-	// (b) Remove 2 committed, then truncate the Remove away -> voter 2 back.
+	// (b) Remove 2 appended but UNCOMMITTED, then truncate the Remove away
+	//     -> voter 2 back (same T-30 constraint as (a)).
 	cb := newCluster(cfgs3(), addrs3())
 	lb := cb.runUntilLeader(200)
 	if lb == 0 {
 		t.Fatal("no leader (remove-rollback)")
 	}
+	for _, id := range cb.ids {
+		if id != lb {
+			cb.peers[id].tr.Stop()
+		}
+	}
 	idxR, _ := cb.proposeCC(lb, ConfigChange{Kind: CCRemoveNode, NodeID: 2})
 	if idxR == 0 {
 		t.Fatal("Remove 2 rejected")
 	}
-	for i := 0; i < 20; i++ {
-		cb.tick()
-	}
 	pb := cb.peers[lb]
-	if pb.s.Voters()[2] {
-		t.Fatalf("Remove 2 not effective")
+	if pb.s.Voters()[2] || pb.s.CommitIndex() >= idxR {
+		t.Fatalf("setup: Remove not append-effective/uncommitted: voters=%v commit=%d", pb.s.Voters(), pb.s.CommitIndex())
 	}
 	newTermB := pb.s.Term() + 5
 	overB := wire.Message{Type: wire.AppendEntries, From: 9, To: lb, Term: newTermB,

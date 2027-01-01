@@ -167,6 +167,18 @@ func (s *State) stepAppendEntries(msg wire.Message) []Effect {
 			if t, err := s.log.Term(e.Index); err == nil && t == e.Term {
 				continue // idempotent redelivery
 			}
+			// T-30 / ISSUE-46 (A-1/A-2): the committed prefix is
+			// immutable. A conflicting entry at/below commitIndex is an
+			// invariant violation (election restriction guarantees new
+			// leaders hold every committed entry) — reject the WHOLE
+			// message with zero side effects. dragonboat panics here
+			// (logentry.go:293-295/:307-309); skiff rejects per §2.1.
+			if e.Index <= s.commitIndex {
+				s.stats.Rejected++
+				return []Effect{s.send(msg.From, wire.Message{
+					Type: wire.AppendEntriesResp, Term: respTerm, Reject: true, Hint: s.commitIndex,
+				})}
+			}
 			if !haveTrunc {
 				truncIdx, haveTrunc = e.Index-1, true
 			}

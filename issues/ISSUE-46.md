@@ -1,6 +1,6 @@
 # ISSUE-46 — `stepAppendEntries` 缺「已提交前缀不可截断」守卫：异常高 term 消息可静默覆盖已提交条目并回滚已提交成员变更
 
-- **状态**: open
+- **状态**: closed
 - **发现于**: T-29 审计（skiff-fx1，报告 `99622e4`，`reviews/T-29-audit.md` A-1 / A-2）
 - **来源**: 审计
 - **关联 worker / 任务**: skiff-fx1 / T-29
@@ -36,3 +36,18 @@
 - 测试两条：伪造高 term 覆盖已提交普通条目被拒；伪造高 term 覆盖已提交 ConfigChange 被拒且
   voters/everRemoved 不变。
 - A-1 落地后 A-2 自动关闭。
+
+## 处置（T-30，2026-01-01）
+
+- 采用 **Reject 形态**（用户拍板）：`replication.go` 条目分类循环里 `e.Index <= s.commitIndex` 且非幂等匹配
+  （term 不同或 `Term(e.Index)` 报错）→ 整条 AppendEntries 拒绝：`Reject=true`、`Term` 回显 `msg.Term`、
+  `Hint = s.commitIndex`、`stats.Rejected++`，零副作用（不截断/不持久化/不提交/不应用成员变更）。
+- A-2 随之关闭：已提交配置条目被覆盖同样落入守卫（`TestCommittedConfigNotRolledBack` 用 committed Remove 3 验证，
+  voters/everRemoved 不变）。
+- 用例：`TestCommittedPrefixNotTruncated`（含「未提交尾部」边界段，杀 Hint 变异）、
+  `TestCommittedConfigNotRolledBack`、`TestMixedOrderConflictRejected`（混合序回归钉，杀 `&& !haveTrunc` 变异）。
+- 文档：`docs/L3.md` §3.3 已补守卫句 + Hint 回路半句；§3.7 已补「已提交配置条目不可截断」。
+- 链条：T-30 红 `afb7511` → 绿 `d9faf3c`；T-30P `36f29c8`；T-30P2 `1d5ffec`；评审 T-30R/T-30R2 pass、
+  签核 T-30T2 pass @ `1d5ffec`（7/7 变异杀）。
+
+_closed by T-30（评审 T-30R2 pass + 测试签核 T-30T2 pass @ 1d5ffec）_

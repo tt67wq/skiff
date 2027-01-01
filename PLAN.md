@@ -177,13 +177,13 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
-| L3 | `internal/raft` | 1855 | — | 19 契约测试；12/12 变异杀（T-28T2 @ `8309e5f`）；I1–I9 断言；`-race` 全绿 |
+| L3 | `internal/raft` | 1890 | — | 24 契约测试（19 验收 + 5 补丁）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
 - 基准（M4 Pro / APFS）：`Append` 1 条 + fsync ≈ 4.9 ms；100 条 + fsync ≈ 4.2 ms（每条 42 µs）。
 - 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
 - L2（`internal/wire` + `internal/transport`，含 `mem` / `fault`）：DoD 全过（`docs/L2.md` §8），`go test ./... -race` 全绿（合入 `e525857`）。
-- L3（`internal/raft`，纯函数状态机 `Step/Tick → []Effect`）：DoD 全过（`docs/L3.md` §7）；TDD 红 `96decef` → 绿 `6df4ef5`；评审 fail（T-28R）→ 补断言 T-28P `c45a277` + 修 2 P1/3 P2/3 P3 T-28F `8309e5f`；复核 T-28R2（fx1）与复签 T-28T2（fx3）均 pass @ `8309e5f`；合入 `2f6c460`；P3-1 记 ISSUE-44（推迟）。
+- L3（`internal/raft`，纯函数状态机 `Step/Tick → []Effect`）：DoD 全过（`docs/L3.md` §7）；TDD 红 `96decef` → 绿 `6df4ef5`；评审 fail（T-28R）→ 补断言 T-28P `c45a277` + 修 2 P1/3 P2/3 P3 T-28F `8309e5f`；复核 T-28R2（fx1）与复签 T-28T2（fx3）均 pass @ `8309e5f`；合入 `2f6c460`；P3-1 记 ISSUE-44（推迟）；T-29 审计（`99622e4`）→ ISSUE-46/47/48；T-30 修（红 `afb7511` → 绿 `d9faf3c`）+ T-30P 补测 `36f29c8` + T-30P2 P3 收尾 `1d5ffec`；评审 T-30R2 + 签核 T-30T2 双 pass @ `1d5ffec`（7/7 变异杀）；ISSUE-46/47 closed。
 
 ## 8. 测试策略
 

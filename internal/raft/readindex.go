@@ -51,7 +51,13 @@ func (s *State) recordRead(ctx, from uint64) []Effect {
 		s.reads = make(map[uint64]*readStatus)
 	}
 	rs := &readStatus{ctx: ctx, index: s.commitIndex, from: from,
-		acks: map[uint64]struct{}{s.id: {}}}
+		acks: make(map[uint64]struct{})}
+	// T-30 / ISSUE-47 (A-3): pre-seed the self-ack ONLY while self is a
+	// current voter (Remove-self window: the dying leader must not pair
+	// its own ack with one follower to fake a quorum).
+	if s.voters[s.id] {
+		rs.acks[s.id] = struct{}{}
+	}
 	s.reads[ctx] = rs
 	s.readQueue = append(s.readQueue, ctx)
 	if !s.readOnlyCommitted {
