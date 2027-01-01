@@ -262,7 +262,7 @@ leader；apply 顺序单调无空洞。重启一致性：任意时间点重启�
 
 老 ISSUE 仍 open（D 组，动前不改）：ISSUE-3（Append 批内失败语义）、ISSUE-4（D12 与实现不符）、
 ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 boundary）、ISSUE-37（L0 API 缺口）。
-顺序：① L3 文档评审 T-27 → ② L3 实现 TDD 红→绿 → ③ 上述老 ISSUE 是否 L3 前清。
+顺序：① L3 文档评审 T-27（fx1 @ `37979fc`，**pass**；P2-1 快照兜底死循环 / P2-2 PreVote 同意条件反写 → 已在 `docs/L3.md` 订正）→ ② L3 实现 TDD 红→绿 → ③ 上述老 ISSUE 是否 L3 前清。
 
 ## 12. 变更记录
 
@@ -270,4 +270,5 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2026-12-31 v14：wire 协议版本号（T-25，合并 `e6b9e5f`）：batch 头 `uvarint version=1` + 每消息 `uvarint msgLen` 定界（同版本只许尾部追加字段）；hello 帧带版本，不符 `wire.ErrVersion` 拒连；`docs/L2.md` 同步
 - 2026-12-31 v15：磁盘格式版本号（T-26，合并 `0dea511`）：`state` 与快照 meta 头 `uvarint FormatVersion=1` → `storage.ErrVersion`（快照 `List`/`Open` 上抛）；WAL 段头版本错 wrap `storage.ErrVersion`；`docs/L1.md` §3/§4/§5 同步
 - 2026-12-31 v16–v20：§11.1 C1–C5/CR-1..5/P2-1..4 全部拍板；L3 修订稿落盘 `docs/L3.md`（`5c0f293`，`3756604` 订正 ReadIndex 入口与放行分支）；`docs/L2.md` §3.3 补 `Hint` 四种消息语义
+- 2027-01-01 v22：T-27 评审（fx1 pass）→ `docs/L3.md` 修 2 个 P2（Hint 回退快照判定提到钳制前、PreVote 同意条件正写）+ 5 个 P3 + 补 C2「被移除节点不得加回」（`everRemoved` 进 `SnapshotMeta.Config` 编码）
 - 2027-01-01 v21：**二次瘦身**：§11.1 的 14 条长表压成速查表（详版在 `docs/L3.md` §9）；§3 删已完成的 L2 小节、Effect 名单改指 `docs/L3.md` §1.3；§7 补 L2 一行；§6 标 P2 完成、剩余工期订正；§12 旧条目压缩；头条状态行订正 v11 → v21；派 T-27（fx1 审 `docs/L3.md`）
