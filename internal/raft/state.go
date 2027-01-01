@@ -198,6 +198,13 @@ func (s *State) Tick(now uint64) []Effect {
 		}
 		return effs
 	default:
+		// T-30P2 / P3-3: a node no longer in voters (Remove appended but
+		// uncommitted, so removed==false) must not campaign or re-probe —
+		// its self vote would pad the new-config quorum (A-3 shape).
+		// dragonboat: !selfRemoved() in nonLeaderTick (raft.go:594).
+		if !s.voters[s.id] {
+			return nil
+		}
 		if now >= s.electionDeadline {
 			if s.role == PreCandidate {
 				return s.resendPreVote()

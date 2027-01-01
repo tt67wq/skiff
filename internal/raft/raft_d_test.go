@@ -393,3 +393,83 @@ func TestNonVoterFollowerDoesNotCampaign(t *testing.T) {
 		t.Fatalf("non-voter term changed: %d -> %d", termBefore, p2.s.Term())
 	}
 }
+
+// T-30P2 / P3-1 regression: a SINGLE AppendEntries mixing an uncommitted
+// conflict FIRST and a committed conflict SECOND must still be rejected
+// whole — the guard must not be short-circuited by haveTrunc.
+func TestMixedOrderConflictRejected(t *testing.T) {
+	c := newCluster(cfgs3(), addrs3())
+	l := c.runUntilLeader(200)
+	if l == 0 {
+		t.Fatal("no leader")
+	}
+	c.propose(l, []byte("a"))
+	for i := 0; i < 10; i++ {
+		c.tick()
+	}
+	var f uint64
+	for _, id := range c.ids {
+		if id != l {
+			f = id
+			break
+		}
+	}
+	fp := c.peers[f]
+	// grow an uncommitted tail on f: direct AppendEntries with Commit=0.
+	last := fp.view.LastIndex()
+	prevT, _ := fp.view.Term(last)
+	tail := wire.Message{Type: wire.AppendEntries, From: l, To: f,
+		Term: fp.s.Term(), LogTerm: prevT, LogIndex: last, Commit: 0,
+		Entries: []storage.Entry{{Index: last + 1, Term: fp.s.Term(), Data: []byte("tail")}}}
+	c.exec(fp, fp.s.Step(tail))
+	tc, tl := fp.s.CommitIndex(), fp.view.LastIndex()
+	if tc == 0 || tl <= tc {
+		t.Fatalf("setup: no uncommitted tail: commit=%d last=%d", tc, tl)
+	}
+	rejBefore := fp.s.stats.Rejected
+	// mixed-order attack: entry 1 conflicts in the UNCOMMITTED tail (sets
+	// truncIdx), entry 2 conflicts at the committed boundary (guard).
+	pt, _ := fp.view.Term(tc - 1)
+	mixed := wire.Message{Type: wire.AppendEntries, From: 9, To: f,
+		Term: fp.s.Term() + 5, LogTerm: pt, LogIndex: tc - 1, Commit: 0,
+		Entries: []storage.Entry{
+			{Index: tl, Term: fp.s.Term() + 5, Data: []byte("EVIL-TAIL")},
+			{Index: tc, Term: fp.s.Term() + 5, Data: []byte("EVIL-COMMITTED")},
+		}}
+	bTerm, _ := fp.view.Term(tc)
+	effs := fp.s.Step(mixed)
+	sends := 0
+	var resp *wire.Message
+	for _, e := range effs {
+		switch e.Kind {
+		case EffectTruncateAfter, EffectPersist, EffectCommit, EffectApply, EffectReset:
+			t.Fatalf("mixed-order attack produced side effect: kind=%d", e.Kind)
+		case EffectSend:
+			sends++
+			if e.Msg.Type == wire.AppendEntriesResp {
+				m := e.Msg
+				resp = &m
+			}
+		default:
+			t.Fatalf("unexpected effect kind=%d", e.Kind)
+		}
+	}
+	if sends != 1 || resp == nil || !resp.Reject {
+		t.Fatalf("mixed-order attack not rejected whole: sends=%d resp=%+v", sends, resp)
+	}
+	if resp.Term != mixed.Term {
+		t.Fatalf("reject Term=%d, want echo %d", resp.Term, mixed.Term)
+	}
+	if resp.Hint != tc {
+		t.Fatalf("reject Hint=%d, want commitIndex=%d", resp.Hint, tc)
+	}
+	if tm, _ := fp.view.Term(tc); tm != bTerm {
+		t.Fatalf("committed entry term changed: %d -> %d", bTerm, tm)
+	}
+	if fp.s.CommitIndex() != tc || fp.view.LastIndex() != tl {
+		t.Fatalf("state mutated: commit=%d last=%d (want %d/%d)", fp.s.CommitIndex(), fp.view.LastIndex(), tc, tl)
+	}
+	if fp.s.stats.Rejected != rejBefore+1 {
+		t.Fatalf("Rejected counter: %d -> %d, want +1", rejBefore, fp.s.stats.Rejected)
+	}
+}
