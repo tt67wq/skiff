@@ -109,6 +109,13 @@ func (s *State) ackRead(from, ctx uint64) []Effect {
 		s.stats.Ignored++
 		return nil
 	}
+	// T-28F P1-1: only CURRENT voters count toward the quorum. A
+	// non-member or removed node must not be able to pair with the
+	// pre-seeded self-ack to release a linearizable read.
+	if !s.voters[from] {
+		s.stats.Ignored++
+		return nil
+	}
 	rs.acks[from] = struct{}{}
 	if len(rs.acks) < s.quorum() {
 		return nil

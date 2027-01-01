@@ -27,7 +27,7 @@ func (s *State) startPreVote(now uint64) []Effect {
 			continue
 		}
 		effs = append(effs, s.send(id, wire.Message{
-			Type: wire.RequestPreVote, Term: s.term + 1, LogTerm: lt, LogIndex: li,
+			Type: wire.RequestPreVote, Term: s.term, LogTerm: lt, LogIndex: li,
 		}))
 	}
 	if len(s.voters) == 1 && s.voters[s.id] {
@@ -54,6 +54,11 @@ func (s *State) stepPreVote(msg wire.Message) []Effect {
 
 func (s *State) stepPreVoteResp(msg wire.Message) []Effect {
 	if s.role != PreCandidate || msg.Term < s.term {
+		s.stats.Ignored++
+		return nil
+	}
+	// T-28F P2-2: only current voters' ballots count.
+	if !s.voters[msg.From] {
 		s.stats.Ignored++
 		return nil
 	}
@@ -127,6 +132,11 @@ func (s *State) stepVote(msg wire.Message) []Effect {
 
 func (s *State) stepVoteResp(msg wire.Message) []Effect {
 	if s.role != Candidate || msg.Term != s.term {
+		s.stats.Ignored++
+		return nil
+	}
+	// T-28F P2-2: only current voters' ballots count.
+	if !s.voters[msg.From] {
 		s.stats.Ignored++
 		return nil
 	}
@@ -240,7 +250,7 @@ func (s *State) resendPreVote() []Effect {
 			continue
 		}
 		effs = append(effs, s.send(id, wire.Message{
-			Type: wire.RequestPreVote, Term: s.term + 1, LogTerm: lt, LogIndex: li,
+			Type: wire.RequestPreVote, Term: s.term, LogTerm: lt, LogIndex: li,
 		}))
 	}
 	return effs

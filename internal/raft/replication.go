@@ -74,7 +74,6 @@ func (s *State) maybeSendEntries(id uint64, p *Progress) []Effect {
 			return s.sendSnapshot(id, p)
 		}
 	}
-	to := last
 	var size uint64
 	var entries []storage.Entry
 	all, err := s.log.Entries(p.next, last)
@@ -82,15 +81,15 @@ func (s *State) maybeSendEntries(id uint64, p *Progress) []Effect {
 		return nil
 	}
 	for _, e := range all {
-		es := uint64(len(e.Data)) + 32
+		// T-28F P3-4: soft upper bound — 5 full-width uvarints worst case
+		// is 50 bytes of per-entry framing overhead on top of Data.
+		es := uint64(len(e.Data)) + 50
 		if len(entries) > 0 && size+es > s.cfg.MaxSizePerMsg {
 			break
 		}
 		entries = append(entries, e)
 		size += es
-		to = e.Index
 	}
-	_ = to
 	p.inflight = true
 	return []Effect{s.send(id, wire.Message{
 		Type: wire.AppendEntries, Term: s.term,
@@ -296,22 +295,4 @@ func (s *State) stepInstallSnapshotResp(msg wire.Message) []Effect {
 	effs := s.maybeCommitLeader()
 	effs = append(effs, s.maybeSendEntries(msg.From, p)...)
 	return effs
-}
-
-// sendProbe sends an empty AppendEntries at prev=last to advance match on
-// followers whose logs already match (leader-with-only-noop case).
-func (s *State) sendProbe(id uint64, p *Progress, prev uint64) []Effect {
-	prevTerm := uint64(0)
-	if prev > 0 {
-		var err error
-		prevTerm, err = s.log.Term(prev)
-		if err != nil {
-			return s.sendSnapshot(id, p)
-		}
-	}
-	p.inflight = true
-	return []Effect{s.send(id, wire.Message{
-		Type: wire.AppendEntries, Term: s.term,
-		LogTerm: prevTerm, LogIndex: prev, Commit: s.commitIndex,
-	})}
 }

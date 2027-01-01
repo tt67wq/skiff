@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/tt67wq/skiff/internal/codec"
 	"github.com/tt67wq/skiff/internal/storage"
 	"github.com/tt67wq/skiff/internal/wire"
 )
@@ -55,6 +56,119 @@ func TestMembershipChange(t *testing.T) {
 	// invalid changes rejected
 	if i, _ := c.peers[l].s.ProposeConfigChange(ConfigChange{Kind: CCRemoveNode, NodeID: 99}); i != 0 {
 		t.Fatalf("Remove of non-voter accepted")
+	}
+	// T-28F P1-2: truncate rollback with NO snapshot must replay from the
+	// INITIAL peer set, not the current (mutated) membership.
+	// (a) Add 4 committed, then a higher-term leader truncates the Add away
+	//     -> Voters() must NOT contain 4 (back to the initial 3).
+	ca := newCluster(cfgs3(), addrs3())
+	la := ca.runUntilLeader(200)
+	if la == 0 {
+		t.Fatal("no leader (add-rollback)")
+	}
+	idxA, _ := ca.proposeCC(la, ConfigChange{Kind: CCAddNode, NodeID: 4, Addr: "n4"})
+	if idxA == 0 {
+		t.Fatal("Add 4 rejected")
+	}
+	for i := 0; i < 20; i++ {
+		ca.tick()
+	}
+	pa := ca.peers[la]
+	if !pa.s.Voters()[4] || pa.s.CommitIndex() < idxA {
+		t.Fatalf("Add 4 not committed: voters=%v commit=%d idx=%d", pa.s.Voters(), pa.s.CommitIndex(), idxA)
+	}
+	// higher-term fake leader overwrites from idxA with a plain entry
+	newTerm := pa.s.Term() + 5
+	over := wire.Message{Type: wire.AppendEntries, From: 9, To: la, Term: newTerm,
+		LogTerm: pa.s.Term(), LogIndex: idxA - 1, Commit: 0,
+		Entries: []storage.Entry{{Index: idxA, Term: newTerm, Data: []byte("overwrite")}}}
+	ca.step(la, over)
+	if pa.s.Voters()[4] {
+		t.Fatalf("truncated Add not rolled back: voters=%v", pa.s.Voters())
+	}
+	if len(pa.s.Voters()) != 3 {
+		t.Fatalf("voter count after Add rollback = %d, want 3", len(pa.s.Voters()))
+	}
+	// (b) Remove 2 committed, then truncate the Remove away -> voter 2 back.
+	cb := newCluster(cfgs3(), addrs3())
+	lb := cb.runUntilLeader(200)
+	if lb == 0 {
+		t.Fatal("no leader (remove-rollback)")
+	}
+	idxR, _ := cb.proposeCC(lb, ConfigChange{Kind: CCRemoveNode, NodeID: 2})
+	if idxR == 0 {
+		t.Fatal("Remove 2 rejected")
+	}
+	for i := 0; i < 20; i++ {
+		cb.tick()
+	}
+	pb := cb.peers[lb]
+	if pb.s.Voters()[2] {
+		t.Fatalf("Remove 2 not effective")
+	}
+	newTermB := pb.s.Term() + 5
+	overB := wire.Message{Type: wire.AppendEntries, From: 9, To: lb, Term: newTermB,
+		LogTerm: pb.s.Term(), LogIndex: idxR - 1, Commit: 0,
+		Entries: []storage.Entry{{Index: idxR, Term: newTermB, Data: []byte("overwrite")}}}
+	cb.step(lb, overB)
+	if !pb.s.Voters()[2] {
+		t.Fatalf("truncated Remove not rolled back: voters=%v", pb.s.Voters())
+	}
+	if len(pb.s.Voters()) != 3 {
+		t.Fatalf("voter count after Remove rollback = %d, want 3", len(pb.s.Voters()))
+	}
+	// (c) snapshot-base path: rebuild from snap.Config (voters {1,2},
+	// everRemoved {3}), append Add 4 then truncate it -> 4 gone, 3 still
+	// ever-removed (base comes from the snapshot, not initVoters).
+	lg := NewMemLog()
+	snapCfg := encodeVotersOf(map[uint64]bool{1: true, 2: true},
+		map[uint64]string{1: "n1", 2: "n2"}, map[uint64]bool{3: true})
+	sm := storage.SnapshotMeta{Index: 10, Term: 2, Config: snapCfg}
+	_ = lg.L.Reset(10, 2)
+	sc := NewState(baseCfg(1), nil, lg, storage.HardState{Term: 2, Commit: 10}, sm)
+	// append Add 4 as a config entry at index 11 (leader not needed for the
+	// append-side membership effect; use AppendEntries from a fake leader).
+	var ccEnc codec.Encoder
+	ccEnc.U64(uint64(CCAddNode))
+	ccEnc.U64(4)
+	ccEnc.PutBytes([]byte("n4"))
+	ccData := append([]byte(nil), ccEnc.Bytes()...)
+	addMsg := wire.Message{Type: wire.AppendEntries, From: 2, To: 1, Term: 2,
+		LogTerm: 2, LogIndex: 10, Commit: 10,
+		Entries: []storage.Entry{{Index: 11, Term: 2, Type: storage.EntryConfigChange, Data: ccData}}}
+	cexec(sc, sc.Step(addMsg))
+	if !sc.Voters()[4] {
+		t.Fatalf("snapshot-base Add not effective on append")
+	}
+	truncMsg := wire.Message{Type: wire.AppendEntries, From: 2, To: 1, Term: 3,
+		LogTerm: 2, LogIndex: 10, Commit: 10,
+		Entries: []storage.Entry{{Index: 11, Term: 3, Data: []byte("plain")}}}
+	cexec(sc, sc.Step(truncMsg))
+	if sc.Voters()[4] {
+		t.Fatalf("snapshot-base truncated Add not rolled back: %v", sc.Voters())
+	}
+	if sc.Voters()[3] || !sc.Voters()[1] || !sc.Voters()[2] {
+		t.Fatalf("snapshot-base rollback lost base voters: %v", sc.Voters())
+	}
+}
+
+// cexec executes a bare State's effects against its own MemLog (no cluster).
+func cexec(s *State, effs []Effect) {
+	lg := s.log.(MemLog)
+	for _, e := range effs {
+		switch e.Kind {
+		case EffectPersist:
+			if len(e.Entries) > 0 {
+				if err := lg.L.Append(e.Entries); err != nil {
+					panic(err)
+				}
+				_ = lg.L.Sync()
+			}
+		case EffectTruncateAfter:
+			if err := lg.L.TruncateAfter(e.Index); err != nil {
+				panic(err)
+			}
+		}
 	}
 }
 
@@ -175,6 +289,13 @@ func TestReadIndex(t *testing.T) {
 	if lp.s.PendingReads() != 1 {
 		t.Fatalf("partitioned read not pending")
 	}
+	// T-28F P1-1(a): a NON-VOTER's HeartbeatResp must not count toward the
+	// quorum (self-ack + stranger would otherwise release the read).
+	stranger := wire.Message{Type: wire.HeartbeatResp, From: 99, To: l, Term: lp.s.Term(), Hint: 999}
+	c.exec(lp, lp.s.Step(stranger))
+	if lp.s.PendingReads() != 1 || len(lp.ready) != before {
+		t.Fatalf("non-voter ack released the read: pending=%d ready=%d", lp.s.PendingReads(), len(lp.ready))
+	}
 	lp.s.CancelReadIndex(999)
 	// follower forwards ReadIndex to leader; ReadIndexResp.Hint == requester
 	// ctx. Heal the links first: 15 partitioned ticks expired the follower's
@@ -234,6 +355,40 @@ func TestReadIndex(t *testing.T) {
 	if !foundReady {
 		t.Fatalf("follower resp did not yield ReadyToRead: %v", fEffs)
 	}
+	// T-28F P1-1(b): a REMOVED node's ack must not count either. Fresh
+	// cluster: Remove node 3 (committed), then a read on the leader with a
+	// HeartbeatResp from the removed node 3 must leave it pending.
+	c3 := newCluster(cfgs3(), addrs3())
+	l3 := c3.runUntilLeader(200)
+	if l3 == 0 {
+		t.Fatal("no leader in remove-cluster")
+	}
+	if _, effs := c3.proposeCC(l3, ConfigChange{Kind: CCRemoveNode, NodeID: 3}); len(effs) == 0 {
+		t.Fatal("Remove 3 rejected")
+	}
+	for i := 0; i < 20; i++ {
+		c3.tick()
+	}
+	lp3 := c3.peers[l3]
+	if lp3.s.Voters()[3] {
+		t.Fatalf("node 3 still voter after Remove commit")
+	}
+	// stop the remaining follower so only self-ack + removed-node ack exist
+	for _, id := range c3.ids {
+		if id != l3 && id != 3 {
+			c3.peers[id].tr.Stop()
+		}
+	}
+	c3.readIndex(l3, 444)
+	if lp3.s.PendingReads() != 1 {
+		t.Fatalf("read not pending: %d", lp3.s.PendingReads())
+	}
+	removedAck := wire.Message{Type: wire.HeartbeatResp, From: 3, To: l3, Term: lp3.s.Term(), Hint: 444}
+	c3.exec(lp3, lp3.s.Step(removedAck))
+	if lp3.s.PendingReads() != 1 {
+		t.Fatalf("removed-node ack released the read")
+	}
+	lp3.s.CancelReadIndex(444)
 }
 
 func TestReadIndexCancel(t *testing.T) {

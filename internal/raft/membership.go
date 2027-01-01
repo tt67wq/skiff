@@ -88,18 +88,15 @@ func (s *State) rebuildMembershipAfterTruncate(last uint64) {
 	if len(s.snapMeta.Config) > 0 {
 		base, addrs, removed = decodeVoters(s.snapMeta.Config)
 	} else {
-		for id := range s.voters {
+		// T-28F P1-2: replay base is the INITIAL peer set recorded at
+		// NewState, NOT the current (possibly already-mutated) membership;
+		// everRemoved starts empty. Otherwise a truncated Add/Remove would
+		// never roll back (ghost voter / wrong quorum).
+		for id := range s.initVoters {
 			base[id] = true
 		}
-		// The initial peers are not recoverable from the truncated log
-		// alone; the snapshot path covers compacted logs. For in-memory
-		// logs FirstIndex()==1 keeps every config entry, so replay from
-		// the initial voter set recorded at NewState is exact.
-		for id, a := range s.addrs {
+		for id, a := range s.initAddrs {
 			addrs[id] = a
-		}
-		for id := range s.everRemoved {
-			removed[id] = true
 		}
 	}
 	// Replay config entries up to last from the log start.

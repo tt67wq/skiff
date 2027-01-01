@@ -207,8 +207,9 @@ func TestCommitOnlyCurrentTerm(t *testing.T) {
 			matched++
 		}
 	}
+	// 3-node quorum=2: leader self + 1 follower match is a majority.
 	if matched < 1 {
-		t.Skipf("old-term entry not replicated to majority in budget (matched=%d)", matched)
+		t.Fatalf("old-term entry not replicated to majority in budget (matched=%d)", matched)
 	}
 	if lp.s.CommitIndex() >= oldIdx {
 		t.Fatalf("D7 violated: old-term entry %d committed directly (commit=%d)", oldIdx, lp.s.CommitIndex())

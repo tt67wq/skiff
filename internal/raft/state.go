@@ -91,6 +91,8 @@ type State struct {
 
 	voters             map[uint64]bool
 	addrs              map[uint64]string
+	initVoters         map[uint64]bool   // NewState peers snapshot (T-28F P1-2)
+	initAddrs          map[uint64]string // replay base for no-snapshot truncate
 	pendingConfigIndex uint64
 	removed            bool
 	everRemoved        map[uint64]bool
@@ -136,6 +138,12 @@ func NewState(cfg Config, peers map[uint64]string, log LogView, hs storage.HardS
 	}
 	if snap.Index > s.appliedIndex {
 		s.appliedIndex = snap.Index
+	}
+	s.initVoters = make(map[uint64]bool, len(peers))
+	s.initAddrs = make(map[uint64]string, len(peers))
+	for id, addr := range peers {
+		s.initVoters[id] = true
+		s.initAddrs[id] = addr
 	}
 	if len(snap.Config) > 0 {
 		voters, addrs, removed := decodeVoters(snap.Config)
@@ -203,6 +211,9 @@ func (s *State) Tick(now uint64) []Effect {
 // Step handles one inbound message; invalid/stale input is ignored or
 // rejected per protocol, never an error (docs/L3.md §2.1).
 func (s *State) Step(msg wire.Message) []Effect {
+	// T-28F P3-3: this bound relies on the MessageType enum being
+	// contiguous with ReadIndexResp as the LAST value; adding a new wire
+	// type requires updating this check in lockstep.
 	if msg.Type < wire.RequestPreVote || msg.Type > wire.ReadIndexResp {
 		s.stats.Ignored++
 		return nil

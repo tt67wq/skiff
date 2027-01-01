@@ -219,6 +219,72 @@ func TestPreVoteRejectsStaleNode(t *testing.T) {
 	if fp.s.Term() != fTerm {
 		t.Fatalf("PreVote probes changed receiver term: %d -> %d", fTerm, fp.s.Term())
 	}
+	// T-28F P2-1(a): the PreVote request's Term field must equal the
+	// sender's CURRENT term (docs/L3.md §3.2 — no +1).
+	probeEffs := fp.s.Tick(c.now + 2000) // still PreCandidate: resend path
+	foundProbe := false
+	for _, e := range probeEffs {
+		if e.Kind == EffectSend && e.Msg.Type == wire.RequestPreVote {
+			foundProbe = true
+			if e.Msg.Term != fp.s.Term() {
+				t.Fatalf("PreVote Term=%d, want current term %d", e.Msg.Term, fp.s.Term())
+			}
+		}
+	}
+	if !foundProbe {
+		t.Fatalf("PreCandidate resend produced no RequestPreVote: %v", probeEffs)
+	}
+	// also pin the FIRST probe (startPreVote path) on a fresh isolated node
+	c4 := newCluster(cfgs3(), addrs3())
+	l4 := c4.runUntilLeader(200)
+	if l4 == 0 {
+		t.Fatal("no leader in probe-cluster")
+	}
+	var f4 uint64
+	for _, id := range c4.ids {
+		if id != l4 {
+			f4 = id
+			break
+		}
+	}
+	fp4 := c4.peers[f4]
+	fp4.tr.Stop()
+	firstEffs := fp4.s.Tick(c4.now + 1000)
+	foundFirst := false
+	for _, e := range firstEffs {
+		if e.Kind == EffectSend && e.Msg.Type == wire.RequestPreVote {
+			foundFirst = true
+			if e.Msg.Term != fp4.s.Term() {
+				t.Fatalf("first PreVote Term=%d, want current term %d", e.Msg.Term, fp4.s.Term())
+			}
+		}
+	}
+	if !foundFirst {
+		t.Fatalf("startPreVote produced no RequestPreVote: %v", firstEffs)
+	}
+	// T-28F P2-1(b): receiver one term AHEAD of the candidate -> Reject.
+	ahead := wire.Message{Type: wire.RequestPreVote, From: 9, To: f4,
+		Term: fp4.s.Term() - 1, LogTerm: 99, LogIndex: 99}
+	aheadEffs := fp4.s.Step(ahead)
+	var aheadResp *wire.Message
+	for _, e := range aheadEffs {
+		if e.Kind == EffectSend && e.Msg.Type == wire.RequestPreVoteResp {
+			m := e.Msg
+			aheadResp = &m
+		}
+	}
+	if aheadResp == nil || !aheadResp.Reject {
+		t.Fatalf("candidate one term behind not rejected: %+v", aheadResp)
+	}
+	// T-28F P2-2(a): a NON-VOTER's PreVoteResp must not count. fp4 is
+	// PreCandidate with votes={self}; one stranger grant must not reach
+	// quorum (2/3) nor change role/term.
+	pvTerm := fp4.s.Term()
+	grant := wire.Message{Type: wire.RequestPreVoteResp, From: 9, To: f4, Term: pvTerm}
+	fp4.s.Step(grant)
+	if fp4.s.Role() != PreCandidate || fp4.s.Term() != pvTerm {
+		t.Fatalf("non-voter PreVote grant advanced state: role=%v term=%d", fp4.s.Role(), fp4.s.Term())
+	}
 }
 
 func TestPreVoteStepsDownOnHeartbeat(t *testing.T) {
@@ -359,6 +425,48 @@ func TestVotePersistBeforeSend(t *testing.T) {
 	s2 := NewState(p.s.cfg, addrs3(), p.view, p.hs, p.snap)
 	rv2 := wire.Message{Type: wire.RequestVote, From: 8, To: f, Term: term, LogTerm: term, LogIndex: rv.LogIndex}
 	effs2 := s2.Step(rv2)
+	// T-28F P2-2(b): drive a node to Candidate, then a NON-VOTER's grant
+	// must not elect it (votes={self} + stranger < quorum 2/3).
+	c5 := newCluster(cfgs3(), addrs3())
+	l5 := c5.runUntilLeader(200)
+	if l5 == 0 {
+		t.Fatal("no leader in vote-cluster")
+	}
+	var f5 uint64
+	for _, id := range c5.ids {
+		if id != l5 {
+			f5 = id
+			break
+		}
+	}
+	fp5 := c5.peers[f5]
+	fp5.tr.Stop()                         // isolate: PreVote probes drop, no real grants arrive
+	c5.exec(fp5, fp5.s.Tick(c5.now+1000)) // -> PreCandidate
+	if fp5.s.Role() != PreCandidate {
+		t.Fatalf("role=%v, want PreCandidate", fp5.s.Role())
+	}
+	// one REAL voter's PreVote grant -> Candidate (quorum self+1)
+	var realVoter uint64
+	for _, id := range c5.ids {
+		if id != l5 && id != f5 {
+			realVoter = id
+			break
+		}
+	}
+	preGrant := wire.Message{Type: wire.RequestPreVoteResp, From: realVoter, To: f5, Term: fp5.s.Term()}
+	c5.exec(fp5, fp5.s.Step(preGrant))
+	if fp5.s.Role() != Candidate {
+		t.Fatalf("role=%v, want Candidate after real PreVote quorum", fp5.s.Role())
+	}
+	candTerm := fp5.s.Term()
+	strangerGrant := wire.Message{Type: wire.RequestVoteResp, From: 9, To: f5, Term: candTerm}
+	c5.exec(fp5, fp5.s.Step(strangerGrant))
+	if fp5.s.Role() == Leader {
+		t.Fatalf("non-voter RequestVote grant elected the candidate")
+	}
+	if fp5.s.Role() != Candidate || fp5.s.Term() != candTerm {
+		t.Fatalf("non-voter grant disturbed candidate: role=%v term=%d", fp5.s.Role(), fp5.s.Term())
+	}
 	for _, e := range effs2 {
 		if e.Kind == EffectSend && e.Msg.Type == wire.RequestVoteResp && !e.Msg.Reject {
 			t.Fatalf("double vote after restart: granted to second candidate")
