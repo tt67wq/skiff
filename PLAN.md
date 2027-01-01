@@ -159,12 +159,12 @@ type StateMachine interface {
 | P1 | L1 | WAL 与快照的写读、截断、崩溃自愈通过 + 基准 ✅ 2026-12-30 | 1 周 |
 | P2 | L2 | TCP 传输回环、重连、丢包注入通过 ✅ 2026-12-31 | 1 周 |
 | P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 ✅ 2027-01-01 | 1.5 周 |
-| P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 | 1.5 周 |
+| P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 ✅ 2027-01-02 | 1.5 周 |
 | P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-剩余约 5.5 周（单人，P4–P7）。P3 已过（2027-01-01）：算法核心已证明可用，之后全是接 IO。
+剩余约 4 周（单人，P5–P7）。P3 已过（2027-01-01）；P4 已过（2027-01-02）：驱动层跑通，接下来是会话/读语义（L5）、宿主（L6）、模型测试（L7）。
 
 ## 7. 已完成记录
 
@@ -177,6 +177,7 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
+| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v4 |
 | L3 | `internal/raft` | 1890 | — | 24 契约测试（19 验收 + 5 补丁）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
@@ -184,6 +185,7 @@ type StateMachine interface {
 - 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
 - L2（`internal/wire` + `internal/transport`，含 `mem` / `fault`）：DoD 全过（`docs/L2.md` §8），`go test ./... -race` 全绿（合入 `e525857`）。
 - L3（`internal/raft`，纯函数状态机 `Step/Tick → []Effect`）：DoD 全过（`docs/L3.md` §7）；TDD 红 `96decef` → 绿 `6df4ef5`；评审 fail（T-28R）→ 补断言 T-28P `c45a277` + 修 2 P1/3 P2/3 P3 T-28F `8309e5f`；复核 T-28R2（fx1）与复签 T-28T2（fx3）均 pass @ `8309e5f`；合入 `2f6c460`；P3-1 记 ISSUE-44（推迟）；T-29 审计（`99622e4`）→ ISSUE-46/47/48；T-30 修（红 `afb7511` → 绿 `d9faf3c`）+ T-30P 补测 `36f29c8` + T-30P2 P3 收尾 `1d5ffec`；评审 T-30R2 + 签核 T-30T2 双 pass @ `1d5ffec`（7/7 变异杀）；ISSUE-46/47 closed。
+- L4（`internal/group`，单 loop goroutine + proposal 轮合批）：DoD 全过（`docs/L4.md` v4 §7）；设计 v1→v2（overlayLog）→v3（T-31 P2×4/P3×6）→v4（T-32 偏差 6 条 + 评审回灌）；TDD 红 `30b4acb` → 绿 `5edbd7d`（21 用例）；评审 T-32R fail（P1-1 同轮等待值、P2×3）→ 补 T-32P `3c11da9`（m7 钉住）+ T-32Q `eb047d1`（P1-1/P2-1/P2-2/P2-3）；复签 T-32T2（fx3）15/15 变异杀 + 复评 T-32R2（fx1）均 pass @ `eb047d1`；合入 `eafc312`；P3 记 ISSUE-52；L3 缝隙记 ISSUE-50/51。
 
 ## 8. 测试策略
 
