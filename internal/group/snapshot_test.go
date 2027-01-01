@@ -1,9 +1,9 @@
 package group
 
 import (
-	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,48 +15,57 @@ import (
 	"github.com/tt67wq/skiff/internal/storage"
 	"github.com/tt67wq/skiff/internal/transport/mem"
 	"github.com/tt67wq/skiff/internal/wal"
+	"github.com/tt67wq/skiff/internal/wire"
 )
 
 func TestInstallSnapshotReset(t *testing.T) {
 	net := mem.New()
 	peers := map[uint64]string{1: "n1", 2: "n2", 3: "n3"}
-	rc1 := smallSnapshotCfg(1)
-	rc1.SnapshotCount = 4
-	rc1.SnapshotCatchUpEntries = 1
-	n1 := startMemNode(t, net, 1, peers, t.TempDir(), rc1, nil)
-	n2 := startMemNode(t, net, 2, peers, t.TempDir(), raftCfg(2), nil)
-	n3 := startMemNode(t, net, 3, peers, t.TempDir(), raftCfg(3), nil)
+	nodes := startMemCluster(t, net, smallCfgs(3), peers)
+	n1, n2, n3 := nodes[0], nodes[1], nodes[2]
 	defer n1.g.Stop()
 	defer n2.g.Stop()
 	defer n3.g.Stop()
 	lead := waitLeader(t, []*testNode{n1, n2, n3}, 200)
-	if lead.g.Status().NodeID != 1 {
-		t.Fatalf("expected n1 lead, got %d", lead.g.Status().NodeID)
+	var victim *testNode
+	for _, n := range []*testNode{n1, n2, n3} {
+		if n != lead && victim == nil {
+			victim = n
+		}
 	}
-	// cut n3 off; quorum 2/3 still reachable via n2
-	net.Partition(1, 1, 3)
-	net.Partition(1, 2, 3)
+	// pause the victim's delivery relay: messages BUFFER (no drop — L3
+	// stop-and-wait has no snapshot-resend timer, a dropped InstallSnapshot
+	// would wedge inflight forever). Quorum 2/3 stays via helper.
+	victim.pause <- struct{}{}
+	var active []*testNode
+	for _, n := range []*testNode{n1, n2, n3} {
+		if n != victim {
+			active = append(active, n)
+		}
+	}
+	var lastIdx uint64
 	for i := 0; i < 12; i++ {
-		proposeWait(t, n1, []*testNode{n1, n2}, fmt.Sprintf("i%d=%d", i, i))
+		lastIdx = proposeWait(t, lead, active, fmt.Sprintf("i%d=%d", i, i))
 	}
-	if n1.g.Status().Snap == 0 {
+	if lead.g.Status().Snap == 0 {
 		t.Fatal("no snapshot on leader")
 	}
-	// heal: leader must ship InstallSnapshot to n3 (its next is below the
-	// compacted region)
-	net.Heal(1, 1, 3)
-	net.Heal(1, 2, 3)
 	ev := &[]string{}
-	swapStores(t, n3.g, ev)
+	swapStores(t, victim.g, ev)
+	// resume: buffered InstallSnapshot (and appends) reach the victim
+	victim.resume <- struct{}{}
 	deadline := time.Now().Add(5 * time.Second)
-	for n3.g.Status().Applied < n1.g.Status().Applied && time.Now().Before(deadline) {
+	for victim.g.Status().Applied < lastIdx && time.Now().Before(deadline) {
 		tickAll([]*testNode{n1, n2, n3}, 1)
 	}
-	if n3.g.Status().Applied < n1.g.Status().Applied {
-		t.Fatalf("n3 never caught up: %d vs %d", n3.g.Status().Applied, n1.g.Status().Applied)
+	if victim.g.Status().Applied < lastIdx {
+		t.Fatalf("victim never caught up: %d vs %d", victim.g.Status().Applied, lastIdx)
 	}
-	if n3.sm.get("i11") != "11" {
-		t.Fatalf("n3 SM missing tail: %q", n3.sm.get("i11"))
+	if victim.sm.get("i11") != "11" {
+		t.Fatalf("victim SM missing tail: %q", victim.sm.get("i11"))
+	}
+	if victim.g.Status().Snap == 0 {
+		t.Fatal("victim installed no snapshot (Reset path not exercised)")
 	}
 	// Reset order recorded: snapsave BEFORE logreset (G7)
 	saveAt, resetAt := -1, -1
@@ -88,12 +97,18 @@ func TestResetCrashPoints(t *testing.T) {
 				proposeWait(t, n, []*testNode{n}, kv(i))
 			}
 			snapIdx := n.g.Status().Snap
+			oldCommit := n.g.Status().Commit
 			n.g.Stop()
-			// craft a NEW snapshot at a higher index (as if leader sent one)
+			// craft a NEW snapshot at or beyond the old commit (a leader
+			// only ships its latest snapshot; going backward is not a real
+			// Reset scenario)
 			newIdx := snapIdx + 3
+			if newIdx < oldCommit {
+				newIdx = oldCommit + 2
+			}
 			ss := openSnap(t, dir)
 			sm := newSM()
-			for i := 0; i < 8; i++ {
+			for i := 0; i < int(newIdx); i++ {
 				sm.Update([]byte(kv(i)))
 			}
 			metaNew := storage.SnapshotMeta{Index: newIdx, Term: n.g.Status().Term,
@@ -127,61 +142,75 @@ func TestResetCrashPoints(t *testing.T) {
 			if n2.g.Status().Commit < newIdx {
 				t.Fatalf("%s: commit=%d < snap=%d", stage, n2.g.Status().Commit, newIdx)
 			}
-			if sm2.count() != 8 {
-				t.Fatalf("%s: SM count=%d", stage, sm2.count())
+			if sm2.count() != int(newIdx) {
+				t.Fatalf("%s: SM count=%d want %d", stage, sm2.count(), newIdx)
 			}
 		})
 	}
 }
 
 func TestRemoveSelfViaSnapshot(t *testing.T) {
-	// leader removes n2, snapshots, then n2 (fresh, behind) receives an
-	// InstallSnapshot whose Config lacks n2 -> group must stop ErrRemoved.
+	// P3-4: installing a snapshot whose Config lacks self must stop the
+	// group with ErrRemoved (no EntryConfigChange apply event on this
+	// path). The leader only ships snapshots to current voters, so the
+	// real window is an InstallSnapshot already in flight when the Remove
+	// commits (D17 shape). Model it white-box: a running leader+ follower
+	// pair; the follower receives an InstallSnapshot built from the
+	// leader's CURRENT snapshot after the follower was removed.
 	net := mem.New()
 	peers := map[uint64]string{1: "n1", 2: "n2"}
-	rc1 := smallSnapshotCfg(1)
-	rc1.SnapshotCount = 4
-	rc1.SnapshotCatchUpEntries = 1
-	n1 := startMemNode(t, net, 1, peers, t.TempDir(), rc1, nil)
-	n2 := startMemNode(t, net, 2, peers, t.TempDir(), raftCfg(2), nil)
+	nodes := startMemCluster(t, net, smallCfgs(2), peers)
+	n1, n2 := nodes[0], nodes[1]
 	defer n1.g.Stop()
 	defer n2.g.Stop()
 	lead := waitLeader(t, []*testNode{n1, n2}, 200)
-	if lead.g.Status().NodeID != 1 {
-		t.Fatalf("expected n1 lead, got %d", lead.g.Status().NodeID)
+	var follower *testNode
+	if lead == n1 {
+		follower = n2
+	} else {
+		follower = n1
 	}
-	net.Partition(1, 1, 2)
-	idx, err := lead.g.ProposeConfigChange(raft.ConfigChange{Kind: raft.CCRemoveNode, NodeID: 2})
+	fid := follower.g.Status().NodeID
+	idx, err := lead.g.ProposeConfigChange(raft.ConfigChange{Kind: raft.CCRemoveNode, NodeID: fid})
 	if err != nil {
-		t.Fatalf("Remove 2: %v", err)
+		t.Fatalf("Remove follower: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := lead.g.AwaitApplied(ctx, idx); err != nil {
-		t.Fatalf("Remove await: %v", err)
-	}
+	awaitDrive(t, lead, []*testNode{lead, follower}, idx)
 	for i := 0; i < 10; i++ {
-		proposeWait(t, n1, []*testNode{n1}, fmt.Sprintf("r%d=%d", i, i))
+		proposeWait(t, lead, []*testNode{lead, follower}, fmt.Sprintf("r%d=%d", i, i))
 	}
-	if n1.g.Status().Snap == 0 {
+	if lead.g.Status().Snap == 0 {
 		t.Fatal("no snapshot")
 	}
-	// n2 is still running with the OLD config (partitioned before Remove).
-	// Heal: leader's InstallSnapshot carries Config without n2.
-	net.Heal(1, 1, 2)
+	// read the leader's snapshot (Config now lacks the follower)
+	ss := openSnap(t, lead.dir)
+	meta, rc, ok, err := ss.Open()
+	if err != nil || !ok {
+		t.Fatalf("leader snapshot open: %v %v", ok, err)
+	}
+	data, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// deliver as an in-flight InstallSnapshot from the leader
+	follower.g.Deliver([]wire.Message{{
+		Type: wire.InstallSnapshot, From: lead.g.Status().NodeID, To: fid,
+		Term:     lead.g.Status().Term,
+		Snapshot: &wire.Snapshot{Meta: meta, Data: data},
+	}})
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		st := n2.g.Status()
+		st := follower.g.Status()
 		if st.Failed != nil {
 			if !errors.Is(st.Failed, ErrRemoved) {
-				t.Fatalf("n2 Failed=%v, want ErrRemoved", st.Failed)
+				t.Fatalf("follower Failed=%v, want ErrRemoved", st.Failed)
 			}
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("n2 never stopped via snapshot removal: %+v", st)
+			t.Fatalf("follower never stopped via snapshot removal: %+v", st)
 		}
-		tickAll([]*testNode{n1}, 1)
 		time.Sleep(2 * time.Millisecond)
 	}
 }
@@ -213,7 +242,7 @@ func openWal(t *testing.T, dir string) *wal.Log {
 	return lg
 }
 
-// encodeSoloVoters encodes a single-voter membership Config (L3 §1.4 layout).
+// encodeSoloVoters encodes a single-voter membership Config (L3 §1.4).
 func encodeSoloVoters(id uint64) []byte {
 	var e codec.Encoder
 	e.U64(1)

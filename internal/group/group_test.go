@@ -100,11 +100,7 @@ func TestEffectOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Propose: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := n.g.AwaitApplied(ctx, idx); err != nil {
-		t.Fatalf("await: %v", err)
-	}
+	awaitDrive(t, n, []*testNode{n}, idx)
 	// find the sync and the first send AFTER it; sync must precede any
 	// send/commit of this round (G2)
 	evMu.Lock()
@@ -153,26 +149,31 @@ func TestProposalRoundBatching(t *testing.T) {
 	rl, rm, _ := swapStores(t, n.g, ev)
 	fs := &fakeSender{events: ev}
 	swapSender(t, n.g, fs)
-	// keep the loop busy so 10 Proposes queue up: submit all from one
-	// goroutine burst without waiting, then collect.
+	// queue all 10 Proposes BEFORE the loop can run a round: park the loop
+	// on a blocking lookup? No — submit raw requests white-box while the
+	// loop is busy executing a slow round. Simplest deterministic shape:
+	// pause the loop by filling reqCh from THIS goroutine (cap 256) while
+	// it processes one long round triggered by a tick storm; then release.
+	// White-box: enqueue directly, then read replies.
+	reqs := make([]*request, 10)
+	for i := 0; i < 10; i++ {
+		reqs[i] = &request{
+			kind:  reqPropose,
+			cmd:   []byte(fmt.Sprintf("k%d=v%d", i, i)),
+			reply: make(chan reqResult, 1),
+			ctx:   context.Background(),
+		}
+		n.g.reqCh <- reqs[i]
+	}
 	type res struct {
 		idx uint64
 		err error
 	}
 	results := make([]res, 10)
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			idx, err := n.g.Propose([]byte(fmt.Sprintf("k%d=v%d", i, i)))
-			results[i] = res{idx, err}
-		}(i)
+	for i, req := range reqs {
+		r := <-req.reply
+		results[i] = res{r.index, r.err}
 	}
-	close(start)
-	wg.Wait()
 	var last uint64
 	seen := map[uint64]bool{}
 	for i, r := range results {
@@ -199,11 +200,12 @@ func TestProposalRoundBatching(t *testing.T) {
 			t.Fatalf("indices not contiguous: %v", seen)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := n.g.AwaitApplied(ctx, last); err != nil {
-		t.Fatalf("await last: %v", err)
-	}
+	// counters BEFORE any post-burst ticks: G3 bounds apply to the burst
+	// rounds only (later tick rounds legitimately Save on each Commit)
+	burstSyncs := rl.syncCount()
+	burstSaves := rm.saveCount()
+	burstStats := n.g.Stats()
+	awaitDrive(t, n, []*testNode{n}, last)
 	// wal LastIndex == highest returned index (G13)
 	if got := n.g.Status().Applied; got < last {
 		t.Fatalf("applied %d < last %d", got, last)
@@ -212,13 +214,15 @@ func TestProposalRoundBatching(t *testing.T) {
 	if st.ProposalRounds == 0 || st.MergedRequests < 10 {
 		t.Fatalf("batching stats: %+v", st)
 	}
-	// at least one multi-request round must have fsynced exactly once:
-	// total syncs <= number of proposal rounds (+election rounds before swap)
-	if rl.syncCount() > int(st.ProposalRounds) {
-		t.Fatalf("sync count %d > proposal rounds %d (no merging)", rl.syncCount(), st.ProposalRounds)
+	if burstStats.ProposalRounds == 0 || burstStats.MergedRequests < 10 {
+		t.Fatalf("burst did not merge: %+v", burstStats)
 	}
-	if rm.saveCount() > 2*int(st.ProposalRounds) {
-		t.Fatalf("meta saves %d > 2x rounds %d", rm.saveCount(), st.ProposalRounds)
+	// G3: N merged Propose => Sync exactly once per round, Save <= 2/round
+	if burstSyncs > int(burstStats.ProposalRounds) {
+		t.Fatalf("sync count %d > proposal rounds %d (no merging)", burstSyncs, burstStats.ProposalRounds)
+	}
+	if burstSaves > 2*int(burstStats.ProposalRounds) {
+		t.Fatalf("meta saves %d > 2x rounds %d", burstSaves, burstStats.ProposalRounds)
 	}
 	for _, b := range fs.all() {
 		if len(b) > wire.MaxBatchMsgs {
@@ -259,7 +263,22 @@ func TestProposalRoundNoMixedInput(t *testing.T) {
 			}
 		}(i)
 	}
-	wg.Wait()
+	// drive ticks until all goroutines finish (commit finalizes on ticks)
+	doneAll := make(chan struct{})
+	go func() { wg.Wait(); close(doneAll) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case <-doneAll:
+			goto finished
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("mixed-input goroutines stuck")
+		}
+		tickAll([]*testNode{n}, 1)
+	}
+finished:
 	for i := range idxs {
 		if errs[i] != nil {
 			t.Fatalf("req %d: %v", i, errs[i])
@@ -345,16 +364,43 @@ func TestReadIndexHandoff(t *testing.T) {
 	if err != nil || val != "rv" {
 		t.Fatalf("LookupAfter: %v %v", val, err)
 	}
-	// cancelled read never delivered
-	if err := n.g.RequestReadIndex(888); err != nil {
+	// cancelled read never delivered: needs a genuinely PENDING read, so
+	// use a 3-node cluster with one follower cut (quorum 2 not reached by
+	// self alone... self+1 ack = quorum; cut BOTH followers instead).
+	net := mem.New()
+	peers3 := map[uint64]string{1: "n1", 2: "n2", 3: "n3"}
+	var nodes3 []*testNode
+	for i := uint64(1); i <= 3; i++ {
+		nodes3 = append(nodes3, startMemNode(t, net, i, peers3, t.TempDir(), raftCfg(i), nil))
+	}
+	defer func() {
+		for _, n := range nodes3 {
+			n.g.Stop()
+		}
+	}()
+	lead3 := waitLeader(t, nodes3, 200)
+	lid := lead3.g.Status().NodeID
+	for _, n := range nodes3 {
+		if n.g.Status().NodeID != lid {
+			net.Partition(1, lid, n.g.Status().NodeID)
+		}
+	}
+	if err := lead3.g.RequestReadIndex(888); err != nil {
 		t.Fatalf("read 888: %v", err)
 	}
-	n.g.CancelReadIndex(888)
-	n.g.CancelReadIndex(888) // idempotent
-	tickAll([]*testNode{n}, 5)
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// read is queued (no follower acks possible); cancel it
+	lead3.g.CancelReadIndex(888)
+	lead3.g.CancelReadIndex(888) // idempotent
+	// heal and drive: the cancelled read must never surface
+	for _, n := range nodes3 {
+		if n.g.Status().NodeID != lid {
+			net.Heal(1, lid, n.g.Status().NodeID)
+		}
+	}
+	tickAll(nodes3, 10)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel2()
-	rr2, err := n.g.NextReady(ctx2)
+	rr2, err := lead3.g.NextReady(ctx2)
 	if err == nil && rr2.Ctx == 888 {
 		t.Fatal("cancelled read delivered")
 	}
@@ -378,20 +424,13 @@ func TestConfigChangeAndRemoveSelf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := lead.g.AwaitApplied(ctx, idx); err != nil {
-		// quorum now 3 of 4 with node4 absent: leader+2 followers = 3, ok
-		t.Fatalf("Add await: %v", err)
-	}
+	awaitDrive(t, lead, nodes, idx)
 	// Remove 4 again to restore quorum
 	idx2, err := lead.g.ProposeConfigChange(raft.ConfigChange{Kind: raft.CCRemoveNode, NodeID: 4})
 	if err != nil {
 		t.Fatalf("Remove 4: %v", err)
 	}
-	if err := lead.g.AwaitApplied(ctx, idx2); err != nil {
-		t.Fatalf("Remove4 await: %v", err)
-	}
+	awaitDrive(t, lead, nodes, idx2)
 	// Remove the leader itself -> group stops with ErrRemoved
 	lid := lead.g.Status().NodeID
 	idx3, err := lead.g.ProposeConfigChange(raft.ConfigChange{Kind: raft.CCRemoveNode, NodeID: lid})
@@ -399,6 +438,16 @@ func TestConfigChangeAndRemoveSelf(t *testing.T) {
 		t.Fatalf("Remove self: %v", err)
 	}
 	_ = idx3
+	var alive []*testNode
+	for _, n := range nodes {
+		if n.g.Status().NodeID != lid {
+			alive = append(alive, n)
+		}
+	}
+	// the dying leader cannot commit its own Remove (not a voter anymore);
+	// the remaining voters must elect a new leader — break their timer
+	// symmetry the same way waitLeader does
+	primeElection(alive)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		st := lead.g.Status()
@@ -411,13 +460,10 @@ func TestConfigChangeAndRemoveSelf(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("leader never stopped after Remove-self: %+v", st)
 		}
-		var alive []*testNode
-		for _, n := range nodes {
-			if n.g.Status().NodeID != lid {
-				alive = append(alive, n)
-			}
-		}
-		tickAll(alive, 1)
+		// tick ALL nodes: the dying leader must RECEIVE the new leader's
+		// AppendEntries to commit the Remove entry (it is a follower for
+		// that entry; only its own campaigning is disabled)
+		tickAll(nodes, 1)
 	}
 	if err := lead.g.Stop(); err != nil && !errors.Is(err, ErrRemoved) {
 		t.Fatalf("Stop after removed: %v", err)
@@ -453,7 +499,7 @@ func TestFailStop(t *testing.T) {
 			if err == nil {
 				deadline := time.Now().Add(3 * time.Second)
 				for n.g.Status().Failed == nil && time.Now().Before(deadline) {
-					time.Sleep(2 * time.Millisecond)
+					tickAll([]*testNode{n}, 1)
 				}
 			}
 			if n.g.Status().Failed == nil {
@@ -508,18 +554,32 @@ func TestDeliverBackpressure(t *testing.T) {
 	// while flood is in flight, Propose must still complete
 	deadline := time.Now().Add(5 * time.Second)
 	ok := false
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && !ok {
 		idx, err := n.g.Propose([]byte("bp=1"))
-		if err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			err = n.g.AwaitApplied(ctx, idx)
-			cancel()
-			if err == nil {
-				ok = true
-				break
-			}
+		if err != nil {
+			n.tickSure()
+			time.Sleep(2 * time.Millisecond)
+			continue
 		}
-		tickAll([]*testNode{n}, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done2 := make(chan error, 1)
+		go func() { done2 <- n.g.AwaitApplied(ctx, idx) }()
+		adl := time.Now().Add(3 * time.Second)
+	await:
+		for {
+			select {
+			case aerr := <-done2:
+				ok = aerr == nil
+				break await
+			default:
+			}
+			if time.Now().After(adl) {
+				break await
+			}
+			n.tickSure()
+			time.Sleep(2 * time.Millisecond)
+		}
+		cancel()
 	}
 	if !ok {
 		t.Fatal("loop stalled under Deliver backpressure")

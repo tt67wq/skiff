@@ -1,6 +1,7 @@
 package group
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -20,7 +21,7 @@ func smallSnapshotCfg(id uint64) raft.Config {
 }
 
 func kv(i int) string {
-	return string(rune('a'+i%26)) + "=" + string(rune('0'+i%10))
+	return fmt.Sprintf("k%d=%d", i, i)
 }
 
 func TestRestartRecoveryWithSnapshot(t *testing.T) {

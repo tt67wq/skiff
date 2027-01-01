@@ -153,11 +153,13 @@ func (f *fakeSender) all() [][]wire.Message {
 // ---- mem network harness ----
 
 type testNode struct {
-	g     *Group
-	sm    *testSM
-	ticks chan struct{}
-	node  *mem.Node
-	dir   string
+	g      *Group
+	sm     *testSM
+	ticks  chan struct{}
+	node   *mem.Node
+	dir    string
+	pause  chan struct{}
+	resume chan struct{}
 }
 
 func raftCfg(id uint64) raft.Config {
@@ -177,17 +179,47 @@ func startMemNode(t *testing.T, net *mem.Network, id uint64, peers map[uint64]st
 	g, err := New(Config{
 		ClusterID: 1, NodeID: id, Dir: dir, Peers: peers,
 		Raft: rc, SM: sm, Transport: node, Ticks: ticks, Salt: 42,
+		WalSegmentSize: 64,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := node.Start(func(msgs []wire.Message) { g.Deliver(msgs) }); err != nil {
+	// per-node relay (D-L4-12 shape): onMsg never blocks the mem
+	// trampoline; pausing the relay buffers instead of dropping
+	relay := make(chan []wire.Message, 4096)
+	pause := make(chan struct{})
+	resume := make(chan struct{})
+	go func() {
+		paused := false
+		for {
+			if paused {
+				<-resume
+				paused = false
+			}
+			select {
+			case <-pause:
+				paused = true
+				continue
+			case msgs, ok := <-relay:
+				if !ok {
+					return
+				}
+				g.Deliver(msgs)
+			}
+		}
+	}()
+	if err := node.Start(func(msgs []wire.Message) {
+		cp := make([]wire.Message, len(msgs))
+		copy(cp, msgs)
+		relay <- cp
+	}); err != nil {
 		t.Fatalf("mem Start: %v", err)
 	}
 	if err := g.Start(); err != nil {
 		t.Fatalf("group Start: %v", err)
 	}
-	return &testNode{g: g, sm: sm, ticks: ticks, node: node, dir: dir}
+	return &testNode{g: g, sm: sm, ticks: ticks, node: node, dir: dir,
+		pause: pause, resume: resume}
 }
 
 func (n *testNode) tick(times int) {
@@ -196,6 +228,16 @@ func (n *testNode) tick(times int) {
 		case n.ticks <- struct{}{}:
 		default: // full: drop like L6 would
 		}
+	}
+}
+
+// tickSure delivers a tick with GUARANTEED consumption (blocking send):
+// test driver semantics — under load the cap-1 channel would drop ticks
+// and commit would never finalize.
+func (n *testNode) tickSure() {
+	select {
+	case n.ticks <- struct{}{}:
+	case <-n.g.done:
 	}
 }
 
@@ -213,8 +255,58 @@ func tickAll(nodes []*testNode, rounds int) {
 	}
 }
 
+// primeElection ticks the LAST node alone past its election deadline so
+// its lease check passes when a peer's PreVote arrives. L3's stepPreVote
+// requires the RECEIVER's timer to be expired; ticking all nodes in
+// lockstep keeps every receiver's timer fresh at every PreVote arrival
+// (2-node livelock: both campaign, both reject, both rebase together).
+// Priming one node breaks the symmetry deterministically.
+func primeElection(nodes []*testNode) {
+	var last *testNode
+	for _, n := range nodes {
+		if n != nil {
+			last = n
+		}
+	}
+	if last == nil {
+		return
+	}
+	for j := 0; j < 25; j++ {
+		last.ticks <- struct{}{}
+		time.Sleep(time.Millisecond)
+	}
+	// drive the OTHER nodes (not the primed one) until a leader emerges:
+	// the primed node's lease is expired, so it grants their PreVotes;
+	// its own campaign was denied back to Follower with a fresh deadline.
+	var others []*testNode
+	for _, n := range nodes {
+		if n != nil && n != last {
+			others = append(others, n)
+		}
+	}
+	if len(others) == 0 {
+		return // single node: its own ticks elect it
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			if n.g.Status().Role == raft.Leader {
+				return
+			}
+		}
+		for _, n := range others {
+			n.ticks <- struct{}{}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 func waitLeader(t *testing.T, nodes []*testNode, budget int) *testNode {
 	t.Helper()
+	primeElection(nodes)
 	for i := 0; i < budget; i++ {
 		for _, n := range nodes {
 			if n == nil {
@@ -236,11 +328,34 @@ func proposeWait(t *testing.T, n *testNode, nodes []*testNode, cmd string) uint6
 	for {
 		idx, err := n.g.Propose([]byte(cmd))
 		if err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			err = n.g.AwaitApplied(ctx, idx)
+			// commit finalizes on a subsequent leader tick / follower ack
+			// (L3 semantics); drive ticks while awaiting
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- n.g.AwaitApplied(ctx, idx) }()
+			deadline := time.Now().Add(3 * time.Second)
+			var aerr error
+		await:
+			for {
+				select {
+				case aerr = <-done:
+					break await
+				default:
+				}
+				if time.Now().After(deadline) {
+					cancel()
+					t.Fatalf("AwaitApplied(%d): timeout", idx)
+				}
+				for _, tn := range nodes {
+					if tn != nil {
+						tn.tickSure()
+					}
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
 			cancel()
-			if err != nil {
-				t.Fatalf("AwaitApplied(%d): %v", idx, err)
+			if aerr != nil {
+				t.Fatalf("AwaitApplied(%d): %v", idx, aerr)
 			}
 			return idx
 		}
@@ -342,9 +457,9 @@ func (r *recSnap) Save(m storage.SnapshotMeta, fn func(io.Writer) error) error {
 // request round-trip (loop-only mutation, race-free).
 func swapStores(t *testing.T, g *Group, events *[]string) (*recLog, *recMeta, *recSnap) {
 	t.Helper()
-	rl := &recLog{Log: g.log, events: events}
-	rm := &recMeta{Store: g.meta, events: events}
-	rs := &recSnap{Store: g.snap, events: events}
+	rl := &recLog{Log: g.log.(*wal.Log), events: events}
+	rm := &recMeta{Store: g.meta.(*meta.Store), events: events}
+	rs := &recSnap{Store: g.snap.(*snapshot.Store), events: events}
 	done := make(chan struct{})
 	g.reqCh <- &request{kind: reqSwap, swap: &swapReq{rl: rl, rm: rm, rs: rs, done: done}}
 	<-done
@@ -352,3 +467,56 @@ func swapStores(t *testing.T, g *Group, events *[]string) (*recLog, *recMeta, *r
 }
 
 // swapReq is declared in request.go's test surface via this file.
+
+// awaitDrive waits for index to be applied while driving ticks (commit
+// finalizes on later ticks/acks, L3 semantics).
+func awaitDrive(t *testing.T, n *testNode, nodes []*testNode, index uint64) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- n.g.AwaitApplied(ctx, index) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("AwaitApplied(%d): %v", index, err)
+			}
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("AwaitApplied(%d): timeout (status %+v)", index, n.g.Status())
+		}
+		for _, tn := range nodes {
+			if tn != nil {
+				tn.tickSure()
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// startMemCluster builds n nodes with per-node raft configs.
+func startMemCluster(t *testing.T, net *mem.Network, cfgs map[uint64]raft.Config, peers map[uint64]string) []*testNode {
+	t.Helper()
+	var nodes []*testNode
+	for id := uint64(1); id <= uint64(len(cfgs)); id++ {
+		nodes = append(nodes, startMemNode(t, net, id, peers, t.TempDir(), cfgs[id], nil))
+	}
+	return nodes
+}
+
+// smallCfgs gives EVERY node the fast-snapshot config so whichever wins
+// the election still snapshots quickly.
+func smallCfgs(n int) map[uint64]raft.Config {
+	m := make(map[uint64]raft.Config, n)
+	for id := uint64(1); id <= uint64(n); id++ {
+		c := raftCfg(id)
+		c.SnapshotCount = 4
+		c.SnapshotCatchUpEntries = 1
+		m[id] = c
+	}
+	return m
+}
