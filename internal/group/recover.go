@@ -12,6 +12,14 @@ import (
 	"github.com/tt67wq/skiff/internal/wal"
 )
 
+// walOpener is the wal-open seam: recoverState only needs the logIO surface,
+// so tests can install a wrapper (e.g. a short-read stub) around the real
+// wal. Production always opens the real wal. Mutated only by serial tests
+// before Start; the loop never reads it.
+var walOpener = func(dir string, opts wal.Options) (logIO, error) {
+	return wal.Open(dir, opts)
+}
+
 // deriveSeed = mix(clusterID) ^ mix(nodeID) ^ mix(salt), splitmix64 (§1).
 func deriveSeed(clusterID, nodeID, salt uint64) uint64 {
 	return mix64(clusterID) ^ mix64(nodeID) ^ mix64(salt)
@@ -59,7 +67,7 @@ func (g *Group) recoverState() (err error) {
 	} else {
 		snapMeta = storage.SnapshotMeta{}
 	}
-	lg, err := wal.Open(filepath.Join(g.cfg.Dir, "wal"), wal.Options{SegmentSize: g.cfg.WalSegmentSize})
+	lg, err := walOpener(filepath.Join(g.cfg.Dir, "wal"), wal.Options{SegmentSize: g.cfg.WalSegmentSize})
 	if err != nil {
 		return err
 	}

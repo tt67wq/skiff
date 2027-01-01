@@ -3,6 +3,7 @@ package group
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tt67wq/skiff/internal/meta"
@@ -133,7 +134,57 @@ func TestRecoveryChecks(t *testing.T) {
 			g2.Stop()
 			t.Fatal("Start succeeded with empty log + commit>0")
 		}
+	}) // T-32P / m7: hs.Commit <= log.Last() but Read(snap+1, commit) returns
+	// FEWER entries than the committed range — the len guard must reject.
+	// The plain truncation shape (shortReplay above) trips the commit>last
+	// precheck first and never reaches the len check; this stub creates the
+	// reachable hole-in-range state via the openWal seam (approach A).
+	t.Run("shortReadWithCommitWithinLast", func(t *testing.T) {
+		dir := t.TempDir()
+		n := singleNode(t, dir, nil, raftCfg(1)) // no snapshots
+		tickAll([]*testNode{n}, 40)
+		for i := 0; i < 5; i++ {
+			proposeWait(t, n, []*testNode{n}, kv(i))
+		}
+		commit := n.g.Status().Commit
+		n.g.Stop()
+		// sanity: the on-disk log really covers the committed range
+		lg := openWalReal(t, dir)
+		last, _, ok := lg.Last()
+		lg.Close()
+		if !ok || last < commit || commit < 2 {
+			t.Fatalf("setup: last=%d ok=%v commit=%d", last, ok, commit)
+		}
+		// install a short-read wrapper: Read drops ONE entry from any
+		// range that spans >=2 entries; Last/Term/etc pass through, so
+		// the commit>last precheck passes and only the len guard can fire
+		realOpen := walOpener
+		walOpener = func(dir string, opts wal.Options) (logIO, error) {
+			l, err := realOpen(dir, opts)
+			if err != nil {
+				return nil, err
+			}
+			return shortReadLog{logIO: l}, nil
+		}
+		defer func() { walOpener = realOpen }()
+		g2, err := New(Config{
+			ClusterID: 1, NodeID: 1, Dir: dir, Peers: map[uint64]string{1: "n1"},
+			Raft: raftCfg(1), SM: newSM(), Transport: &fakeSender{},
+			Ticks: make(chan struct{}, 1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = g2.Start()
+		if err == nil {
+			g2.Stop()
+			t.Fatal("Start succeeded despite short replay read")
+		}
+		if !strings.Contains(err.Error(), "short replay") {
+			t.Fatalf("want short replay error, got: %v", err)
+		}
 	})
+
 }
 
 func TestSnapshotAndCompaction(t *testing.T) {
@@ -173,4 +224,30 @@ func TestSnapshotAndCompaction(t *testing.T) {
 	if fi <= 1 {
 		t.Fatalf("FirstIndex not advanced: %d", fi)
 	}
+}
+
+// openWalReal opens the real wal (bypasses any test seam).
+func openWalReal(t *testing.T, dir string) *wal.Log {
+	t.Helper()
+	lg, err := wal.Open(filepath.Join(dir, "wal"), wal.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lg
+}
+
+// shortReadLog wraps a real log and silently drops the LAST entry of any
+// Read spanning >= 2 entries (hole-in-range short read). Everything else
+// passes through, so recovery's commit>last precheck passes.
+type shortReadLog struct{ logIO }
+
+func (s shortReadLog) Read(from, to uint64) ([]storage.Entry, error) {
+	es, err := s.logIO.Read(from, to)
+	if err != nil {
+		return nil, err
+	}
+	if len(es) >= 2 {
+		return es[:len(es)-1], nil
+	}
+	return es, nil
 }
