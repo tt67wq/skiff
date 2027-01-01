@@ -177,7 +177,7 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
-| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v4 |
+| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v4 |
 | L3 | `internal/raft` | 1890 | — | 24 契约测试（19 验收 + 5 补丁）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
@@ -185,7 +185,7 @@ type StateMachine interface {
 - 提交：`2195057` L0、`beb29b1` L1（另有 docs 提交 `58009d4` D12、`3039f74` L1 设计）。
 - L2（`internal/wire` + `internal/transport`，含 `mem` / `fault`）：DoD 全过（`docs/L2.md` §8），`go test ./... -race` 全绿（合入 `e525857`）。
 - L3（`internal/raft`，纯函数状态机 `Step/Tick → []Effect`）：DoD 全过（`docs/L3.md` §7）；TDD 红 `96decef` → 绿 `6df4ef5`；评审 fail（T-28R）→ 补断言 T-28P `c45a277` + 修 2 P1/3 P2/3 P3 T-28F `8309e5f`；复核 T-28R2（fx1）与复签 T-28T2（fx3）均 pass @ `8309e5f`；合入 `2f6c460`；P3-1 记 ISSUE-44（推迟）；T-29 审计（`99622e4`）→ ISSUE-46/47/48；T-30 修（红 `afb7511` → 绿 `d9faf3c`）+ T-30P 补测 `36f29c8` + T-30P2 P3 收尾 `1d5ffec`；评审 T-30R2 + 签核 T-30T2 双 pass @ `1d5ffec`（7/7 变异杀）；ISSUE-46/47 closed。
-- L4（`internal/group`，单 loop goroutine + proposal 轮合批）：DoD 全过（`docs/L4.md` v4 §7）；设计 v1→v2（overlayLog）→v3（T-31 P2×4/P3×6）→v4（T-32 偏差 6 条 + 评审回灌）；TDD 红 `30b4acb` → 绿 `5edbd7d`（21 用例）；评审 T-32R fail（P1-1 同轮等待值、P2×3）→ 补 T-32P `3c11da9`（m7 钉住）+ T-32Q `eb047d1`（P1-1/P2-1/P2-2/P2-3）；复签 T-32T2（fx3）15/15 变异杀 + 复评 T-32R2（fx1）均 pass @ `eb047d1`；合入 `eafc312`；P3 记 ISSUE-52；L3 缝隙记 ISSUE-50/51。
+- L4（`internal/group`，单 loop goroutine + proposal 轮合批）：DoD 全过（`docs/L4.md` v4 §7）；设计 v1→v2（overlayLog）→v3（T-31 P2×4/P3×6）→v4（T-32 偏差 6 条 + 评审回灌）；TDD 红 `30b4acb` → 绿 `5edbd7d`（21 用例）；评审 T-32R fail（P1-1 同轮等待值、P2×3）→ 补 T-32P `3c11da9`（m7 钉住）+ T-32Q `eb047d1`（P1-1/P2-1/P2-2/P2-3）；复签 T-32T2（fx3）15/15 变异杀 + 复评 T-32R2（fx1）均 pass @ `eb047d1`；合入 `eafc312`；P3 记 ISSUE-52；L3 缝隙记 ISSUE-50/51；T-33 `3ceffb6` 钉 ISSUE-52 P3-b（`TestEffectOrder/mergePersistsHardState`，m1 必杀：m1 下旧 22 名 21 PASS/1 FAIL）。
 
 ## 8. 测试策略
 
@@ -261,3 +261,4 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2027-01-01 v23：**L3 完成并合入**（`2f6c460`）：`internal/raft` 10 生产文件 1855 行 + 3 测试文件；T-28 红→绿→评审 fail（2 P1：ReadIndex 非 voter ack 凑多数、无快照截断回滚失效；3 P2：PreVote Term 与文档矛盾、`stepPreVoteResp/stepVoteResp` 无 voter 校验、Skipf 放水）→ T-28P 补断言（3 存活变异 b/e/h 杀）→ T-28F 修（`8309e5f`）→ T-28R2 + T-28T2 双 pass（12/12 变异杀）；文档裁定落 `c3d17e9`（§3.1 voter 通条、§3.2 PreCandidate 只计 voter 与 Term 钉当前 term、§3.3 日志不匹配拒绝回显请求 term、§3.4 `j` 用新快照点 `idx`、§3.5 ack 只计 voter）；ISSUE-44（harness 挪 `rafttest` 子包，P3-1 推迟）立案；§3 删 L3 小节、§6 P3 ✅、§7 增 L3 行
 - 2027-01-01 v21：**二次瘦身**：§11.1 的 14 条长表压成速查表（详版在 `docs/L3.md` §9）；§3 删已完成的 L2 小节、Effect 名单改指 `docs/L3.md` §1.3；§7 补 L2 一行；§6 标 P2 完成、剩余工期订正；§12 旧条目压缩；头条状态行订正 v11 → v21；派 T-27（fx1 审 `docs/L3.md`）
 - 2027-01-01 v24：**T-30 补丁链合入**（`0b25f71`）：T-29 审计（`99622e4`）发现 ISSUE-46（已提交前缀可截断，high）/ ISSUE-47（Remove-self 窗口 self 票，medium）/ ISSUE-48（高 term RequestVote 重置计时，low，记账未派）→ T-30（红 `afb7511` → 绿 `d9faf3c`：Reject 形态守卫 `Hint=commitIndex` + `maybeCommitLeader`/`recordRead` self 票查 voters）→ T-30T 判 fail（m2「Hint→LastIndex」变异存活）→ T-30P `36f29c8` 补「未提交尾部」边界场景杀 m2 → T-30R pass（P3-1 混合序缺口、P3-3 非 voter 竞选、P3-2 Hint 回路备忘）→ T-30P2 `1d5ffec`（P3-3 `Tick` 加 `!voters[s.id]` 守卫 + P3-1 混合序回归钉，红 `ca4297a`）→ T-30R2 + T-30T2 双 pass @ `1d5ffec`（7/7 变异杀：m1/m1'/m2/m3/m4/m5/m6）→ 合入 `0b25f71`（24 契约测试 = 19 验收 + 5 补丁；生产 10 文件 1890 行）；`docs/L3.md` §3.3 补「已提交前缀不可截断」+ Hint 回路语义、§3.7 补 dying 窗口 self 不计票 / Propose 裁定 / 非 voter 不竞选 / 已提交配置不可截断；ISSUE-46/47 closed
+- 2027-01-02 v25：**T-33 合入**（`3ceffb6`）：ISSUE-52 P3-b 清账——`mergePersists` 的「Commit 取第一个」从集成时序依赖变成合成输入硬断言（`TestEffectOrder/mergePersistsHardState`，不改顶层 22 名）；m1 变异下旧 22 名 21 PASS / 1 FAIL（唯一 FAIL 是新子测），还原 PASS，`ACC_EXIT=0`。

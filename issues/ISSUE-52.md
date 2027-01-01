@@ -12,7 +12,7 @@
 | # | 内容 | 现状 | 处置 |
 |---|---|---|---|
 | P3-a | `docs/L4.md` §2.1 等待者表半句措辞（「已 apply 的查本轮结果表，再查等待者表」易读成串行双查；实现是二选一） | **已修**（`docs/L4.md` 改为「同轮内已 apply 的查表；未 apply 的注册等待者表，由后续 doApply 交付」，标 T-32R2 P3-a） | done |
-| P3-b | **m1（mergePersists 的 Commit 取最后）钉住不稳**：T-32R2 复跑 m1 未杀成——单 voter 合并批里最后一个 Persist 的 commit == 批前已提交水位（L3 乐观推进发生在 appendEntries 的 maybeCommitLeader，晚于 persist 捕获），单节点场景 m1 语义等价；上轮击杀靠多节点用例时序碰巧 | 缺口 | 补 `mergePersists` 合成输入单元用例：构造 `ps[0].HardState.Commit < ps[last].HardState.Commit`，直接断言输出 `Commit == ps[0]`（~15 行），把「取第一个」从集成时序依赖变成硬断言。修后重验 m1 必被该用例杀 |
+| P3-b | **m1（mergePersists 的 Commit 取最后）钉住不稳**：T-32R2 复跑 m1 未杀成——单 voter 合并批里最后一个 Persist 的 commit == 批前已提交水位（L3 乐观推进发生在 appendEntries 的 maybeCommitLeader，晚于 persist 捕获），单节点场景 m1 语义等价；上轮击杀靠多节点用例时序碰巧 | **已修**（T-33 `3ceffb6`：`TestEffectOrder/mergePersistsHardState` 合成 3 个 Persist，断言 `Commit==ps[0]`、Term/Vote==最后、Entries 拼接、其余字段取 ps[0]；m1 变异红：新子测 FAIL 且旧 22 名 21 PASS/1 FAIL，还原后 PASS） | done |
 | P3-c | `errProposalKind`（proposal 轮出现 `TruncateAfter`/`Reset` → fail-stop）路径无专项注入用例（T-32R verdict 11 P3-1；T-32Q 报告列为可选未做） | 缺口 | 白盒注入：让 proposal 轮产生 Truncate/Reset Effect → 断言 fail-stop（`Status().Failed != nil`） |
 | P3-d | `walOpener` 是包级 `var` 缝（`recover.go:19`），约束已入 `docs/L4.md` §7（禁 `t.Parallel`、defer 还原），grep 为空、`-count=2` 干净 | 可接受（T-32R2 §二判 P3 形状备注） | 暂不动；若 L6 需要多处注入 wal 选项，届时改 `Config` 字段注入 |
 
