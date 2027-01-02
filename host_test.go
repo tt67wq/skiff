@@ -364,6 +364,57 @@ func TestHostLifecycle(t *testing.T) {
 			t.Fatal("no Ticks and TickInterval<=0 accepted")
 		}
 	})
+	t.Run("stopOrderReaderClosed", func(t *testing.T) {
+		// §3.5 order observable: park a SyncRead in waitReady (loop held
+		// by a gated Lookup of ANOTHER read). StopCluster closes the
+		// Reader first -> the parked read's r.done branch yields
+		// ErrReaderClosed; only then does g.Stop run (gate released).
+		// With the order reversed, g.Stop would fire first and the
+		// parked read would surface ErrStopped instead.
+		sm := newKV()
+		sm.gate = make(chan struct{})
+		net := mem.New()
+		th := newTestHost(t, net, t.TempDir(), 1, 1)
+		defer th.h.Close()
+		th.start(t, 1, 1, []uint64{1}, map[uint64]string{1: "n1"}, sm)
+		hosts := []*testHost{th}
+		tickAll(hosts, 40)
+		driveUntil(t, hosts, "leader", func() bool { _, ok := th.h.Leader(1); return ok })
+		// read #0 parks the loop inside Lookup("slow")
+		go func() { th.h.SyncRead(context.Background(), 1, []byte("slow")) }()
+		driveUntil(t, hosts, "loop parked", func() bool {
+			buf := make([]byte, 1<<20)
+			n := runtime.Stack(buf, true)
+			return bytes.Contains(buf[:n], []byte("(*kvSM).Lookup"))
+		})
+		// read #1: its RequestReadIndex cannot be processed (loop held)
+		// so it waits in SyncRead's first select; r.done fires on
+		// r.Close -> ErrReaderClosed.
+		rdone := make(chan error, 1)
+		go func() {
+			_, err := th.h.SyncRead(context.Background(), 1, []byte("k"))
+			rdone <- err
+		}()
+		// ensure read #1 registered its pending entry
+		time.Sleep(20 * time.Millisecond)
+		stopped := make(chan error, 1)
+		go func() { stopped <- th.h.StopCluster(1, 1) }()
+		// Stop: unregister -> deliver drain -> r.Close (read #1 wakes
+		// with ErrReaderClosed) -> g.Stop (blocks on parked loop).
+		time.Sleep(50 * time.Millisecond)
+		close(sm.gate) // let the loop finish so g.Stop can return
+		if err := <-stopped; err != nil {
+			t.Fatalf("StopCluster: %v", err)
+		}
+		select {
+		case err := <-rdone:
+			if !errors.Is(err, session.ErrReaderClosed) {
+				t.Fatalf("parked read at Stop: %v want ErrReaderClosed (§3.5 order)", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("parked read never returned")
+		}
+	})
 	t.Run("startStopRestart", func(t *testing.T) {
 		th, hosts := single(t)
 		defer th.h.Close()
@@ -719,6 +770,20 @@ func TestHostSessionIdempotence(t *testing.T) {
 	}
 	if sm.callCount() != 1 { // first write only; retry deduped
 		t.Fatalf("inner Update calls = %d want 1 (dedup)", sm.callCount())
+	}
+	// failed write must NOT advance the handle (Confirm only on success)
+	sf := &Session{ClusterID: 1, ClientID: s.ClientID, SeriesID: 9}
+	sf.Next() // inflight = 9
+	deadCtx, deadCancel := context.WithCancel(context.Background())
+	deadCancel()
+	if err := th.h.ProposeSession(deadCtx, 1, sf, []byte("sk=9")); err == nil {
+		t.Fatal("ProposeSession with dead ctx: nil err")
+	}
+	if sf.SeriesID != 9 {
+		t.Fatalf("failed ProposeSession advanced SeriesID: %d (Confirm-on-success violated)", sf.SeriesID)
+	}
+	if _, sid := sf.Next(); sid != 9 {
+		t.Fatalf("failed ProposeSession cleared inflight: Next=%d want 9", sid)
 	}
 	// mismatch / nil session
 	if err := th.h.ProposeSession(context.Background(), 1, nil, nil); err == nil {
