@@ -33,7 +33,6 @@ func newKV() *kvSM { return &kvSM{vals: make(map[string]string)} }
 func (s *kvSM) Update(cmd []byte) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.calls++
 	cp := make([]byte, len(cmd))
 	copy(cp, cmd)
 	s.seen = append(s.seen, cp)
@@ -41,6 +40,7 @@ func (s *kvSM) Update(cmd []byte) (any, error) {
 	if !ok {
 		return nil, nil
 	}
+	s.calls++ // payload writes only (kv set); register never reaches inner
 	s.vals[string(k)] = string(v)
 	return string(v), nil
 }
@@ -132,6 +132,8 @@ type testHost struct {
 func newTestHost(t *testing.T, net *mem.Network, dir string, cid, nid uint64) *testHost {
 	t.Helper()
 	ticks := make(chan time.Time, 1)
+	// mem routing key = (clusterID, nodeID) of the GROUP (mem has no
+	// shared listener; each group's node is its own endpoint)
 	node := net.Node(cid, nid)
 	h, err := NewHost(HostConfig{Dir: dir, Ticks: ticks, Transport: node})
 	if err != nil {
@@ -177,6 +179,11 @@ func driveUntil(t *testing.T, hosts []*testHost, what string, cond func() bool) 
 			return
 		}
 		tickAll(hosts, 1)
+		// let the fan-out + loop goroutines consume before re-checking
+		// (tickSure only enqueues; without a yield the budget burns
+		// before any tick is processed)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("driveUntil(%s): budget exhausted", what)
 }
@@ -194,26 +201,36 @@ func clusterStatus(t *testing.T, th *testHost, cid uint64) group.Status {
 
 func waitLeader(t *testing.T, hosts []*testHost, cid uint64) *testHost {
 	t.Helper()
-	// break election-timer symmetry: tick first host more
-	for i := 0; i < 30; i++ {
-		hosts[0].tickSure()
+	// primeElection shape (internal/group harness, proven): prime the
+	// LAST host past its deadline (its own campaign gets denied back to
+	// Follower with a fresh deadline, so it GRANTS the others' PreVotes),
+	// then drive only the OTHER hosts. The primed host must NOT be ticked
+	// during the drive — ticking it re-arms its campaign and livelocks.
+	last := hosts[len(hosts)-1]
+	for j := 0; j < 25; j++ {
+		last.tickSure()
+		time.Sleep(time.Millisecond)
 	}
-	var lead *testHost
-	driveUntil(t, hosts, "leader", func() bool {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
 		for _, th := range hosts {
-			th.h.mu.Lock()
-			c := th.h.clusters[cid]
-			th.h.mu.Unlock()
-			if c != nil {
-				if id, ok := c.g.Leader(); ok && id == th.h.cfgFor(cid) {
-					lead = th
-					return true
+			if id, ok := th.h.Leader(cid); ok && id != 0 {
+				for _, th2 := range hosts {
+					if th2.h.cfgFor(cid) == id {
+						return th2
+					}
 				}
 			}
 		}
-		return false
-	})
-	return lead
+		for _, th := range hosts {
+			if th != last {
+				th.tickSure()
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("waitLeader(cid=%d): no leader within budget", cid)
+	return nil
 }
 
 func (h *Host) cfgFor(cid uint64) uint64 {
@@ -247,6 +264,8 @@ func proposeWait(t *testing.T, th *testHost, hosts []*testHost, cid uint64, cmd 
 		default:
 		}
 		tickAll(hosts, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("proposeWait(%s): budget exhausted", cmd)
 	return nil
@@ -275,6 +294,8 @@ func syncReadWait(t *testing.T, th *testHost, hosts []*testHost, cid uint64, cmd
 		default:
 		}
 		tickAll(hosts, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("syncReadWait(%s): budget exhausted", cmd)
 	return nil
@@ -307,7 +328,7 @@ func cluster3WithNet(t *testing.T) ([]*testHost, *mem.Network) {
 	nodes := map[uint64]string{1: "n1", 2: "n2", 3: "n3"}
 	hosts := make([]*testHost, 3)
 	for i := uint64(1); i <= 3; i++ {
-		hosts[i-1] = newTestHost(t, net, base+"/h"+string(rune('0'+i)), i, i)
+		hosts[i-1] = newTestHost(t, net, base+"/h"+string(rune('0'+i)), 1, i)
 		hosts[i-1].start(t, 1, i, []uint64{1, 2, 3}, nodes, nil)
 	}
 	return hosts, net
@@ -557,6 +578,11 @@ func TestHostProposeAndRead(t *testing.T) {
 				break
 			}
 		}
+		// let the leader's first heartbeat reach the follower so its
+		// LeaderID snapshot is populated (L4 round-end lag, §2.1)
+		driveUntil(t, hosts, "follower sees leader", func() bool {
+			return clusterStatus(t, fol, 1).LeaderID != 0
+		})
 		_, err := fol.h.Propose(context.Background(), 1, []byte("x=1"))
 		var nl group.ErrNotLeader
 		if !errors.As(err, &nl) {
@@ -661,6 +687,8 @@ func TestHostSessionIdempotence(t *testing.T) {
 			break
 		}
 		tickAll(hosts, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	if s == nil {
 		t.Fatal("GetSession never returned")
@@ -689,8 +717,8 @@ func TestHostSessionIdempotence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry ProposeSession: %v", err)
 	}
-	if sm.callCount() != 2 { // register + first write; retry deduped
-		t.Fatalf("inner Update calls = %d want 2 (dedup)", sm.callCount())
+	if sm.callCount() != 1 { // first write only; retry deduped
+		t.Fatalf("inner Update calls = %d want 1 (dedup)", sm.callCount())
 	}
 	// mismatch / nil session
 	if err := th.h.ProposeSession(context.Background(), 1, nil, nil); err == nil {
@@ -719,6 +747,8 @@ func proposeSessionWait(t *testing.T, th *testHost, hosts []*testHost, cid uint6
 		default:
 		}
 		tickAll(hosts, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("proposeSessionWait: budget exhausted")
 	return nil
@@ -815,6 +845,8 @@ func TestHostRestartRecovery(t *testing.T) {
 			default:
 			}
 			tickAll(hosts, 1)
+			runtime.Gosched()
+			time.Sleep(time.Millisecond)
 		}
 		if s == nil {
 			t.Fatal("GetSession stuck")
@@ -843,9 +875,12 @@ func TestHostRestartRecovery(t *testing.T) {
 		if sm2.get("k0") != "v" || sm2.get("sess") != "1" {
 			t.Fatal("state lost across restart (H7)")
 		}
-		// dedup table survived: same (cid,sid) write is a no-op
+		// dedup table survived: replay the SAME (cid,sid) — the handle
+		// already Confirmed past it, so rebuild the pre-Confirm state
+		// (in-flight retry semantics, docs/L5.md §2.2 C1)
 		before := sm2.callCount()
-		if err := proposeSessionWait(t, th2, hosts2, 1, s, []byte("sess=1")); err != nil {
+		retry := &Session{ClusterID: 1, ClientID: s.ClientID, SeriesID: 1}
+		if err := proposeSessionWait(t, th2, hosts2, 1, retry, []byte("sess=1")); err != nil {
 			t.Fatal(err)
 		}
 		if sm2.callCount() != before {
@@ -859,6 +894,11 @@ func TestHostRestartRecovery(t *testing.T) {
 	})
 	t.Run("threeHostKillOne", func(t *testing.T) {
 		hosts := cluster3(t)
+		defer func() {
+			for _, th := range hosts {
+				th.h.Close()
+			}
+		}()
 		lead := waitLeader(t, hosts, 1)
 		proposeWait(t, lead, hosts, 1, "tk=tv")
 		var dead *testHost
@@ -871,45 +911,23 @@ func TestHostRestartRecovery(t *testing.T) {
 		driveUntil(t, hosts, "all applied", func() bool {
 			return clusterStatus(t, dead, 1).Applied >= clusterStatus(t, lead, 1).Applied
 		})
-		dead.h.Close()
+		// "kill" the node: StopCluster keeps the Host + transport alive
+		// (mem.Node cannot re-Start after Stop); the group is gone.
+		nid := dead.h.cfgFor(1)
+		if err := dead.h.StopCluster(1, nid); err != nil {
+			t.Fatal(err)
+		}
 		// cluster keeps working with 2/3
 		proposeWait(t, lead, hosts, 1, "tk2=tv2")
-		// reopen dead node: same dir, new SM, new mem node on SAME net
-		// (mem.Node re-registration on same key panics — use fresh net?
-		// dead node's transport was its own mem.Node; re-registering the
-		// same (cid,nid) panics. Use a fresh Host with injected TCP-free
-		// path: create new net.Node via a NEW network is wrong (partition).
-		// mem.Network allows re-register after Stop? Check: Node() panics
-		// on duplicate. So: Stop removed the node? Verify in green phase.)
+		// reopen: same Host, same Dir, NEW SM instance (L4 recovery)
 		sm2 := newKV()
-		th2 := &testHost{dir: dead.dir}
-		ticks := make(chan time.Time, 1)
-		th2.ticks = ticks
-		node2 := dead.node // reuse the SAME mem.Node: Start re-registers onMsg
-		h2, err := NewHost(HostConfig{Dir: dead.dir, Ticks: ticks, Transport: node2})
-		if err != nil {
-			t.Fatalf("reopen NewHost: %v", err)
-		}
-		th2.h = h2
-		defer h2.Close()
-		th2.start(t, 1, dead.h.cfgFor(1), []uint64{1, 2, 3}, map[uint64]string{1: "n1", 2: "n2", 3: "n3"}, sm2)
-		hosts2 := []*testHost{lead, th2}
-		for _, th := range hosts {
-			if th != lead && th != dead {
-				hosts2 = append(hosts2, th)
-			}
-		}
-		tickAll(hosts2, 60)
-		driveUntil(t, hosts2, "recovered node caught up", func() bool {
-			return clusterStatus(t, th2, 1).Applied >= clusterStatus(t, lead, 1).Applied
+		dead.start(t, 1, nid, []uint64{1, 2, 3}, map[uint64]string{1: "n1", 2: "n2", 3: "n3"}, sm2)
+		tickAll(hosts, 60)
+		driveUntil(t, hosts, "recovered node caught up", func() bool {
+			return clusterStatus(t, dead, 1).Applied >= clusterStatus(t, lead, 1).Applied
 		})
 		if sm2.get("tk2") != "tv2" {
 			t.Fatal("reopened node missing post-kill write (H7)")
-		}
-		for _, th := range hosts {
-			if th != dead {
-				th.h.Close()
-			}
 		}
 	})
 }
@@ -941,10 +959,34 @@ func TestHostMembership(t *testing.T) {
 	// second change while pending: propose Add then immediately Remove
 	// (L3 single-step: second must be rejected with ErrRejected)
 	done := make(chan error, 1)
+	done2 := make(chan error, 1)
 	go func() { done <- lead.h.AddNode(context.Background(), 1, 5, "n5") }()
-	// race a second change in before apply
-	err2 := lead.h.RemoveNode(context.Background(), 1, 3)
-	err1 := <-done
+	// race a second change in before apply (both need ticks to progress)
+	go func() { done2 <- lead.h.RemoveNode(context.Background(), 1, 3) }()
+	var err1, err2 error
+	got1, got2 := false, false
+	for i := 0; i < 20000 && (!got1 || !got2); i++ {
+		if !got1 {
+			select {
+			case err1 = <-done:
+				got1 = true
+			default:
+			}
+		}
+		if !got2 {
+			select {
+			case err2 = <-done2:
+				got2 = true
+			default:
+			}
+		}
+		tickAll(all, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	if !got1 || !got2 {
+		t.Fatal("pending-change race never completed")
+	}
 	// at least one must be ErrRejected (pending) OR both applied serially;
 	// the contract: rejection is explicit, never silent success
 	if err1 != nil && !errors.Is(err1, group.ErrRejected) {
@@ -980,6 +1022,8 @@ func ccWait(t *testing.T, th *testHost, hosts []*testHost, fn func() error) erro
 		default:
 		}
 		tickAll(hosts, 1)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("ccWait: budget exhausted")
 	return nil
