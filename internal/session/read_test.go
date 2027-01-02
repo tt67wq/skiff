@@ -99,7 +99,7 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 	// the second read via ctx timeout; release the gate: the late Ready
 	// must be dropped by the pump, not poison a third read.
 	sm := newSM()
-	ps := &pauseSM{testSM: sm, gate: make(chan struct{})}
+	ps := &pauseSM{testSM: sm, gate: make(chan struct{}), entered: make(chan struct{})}
 	n := startGated(t, ps)
 	defer n.g.Stop()
 	ns := []*testNode{n}
@@ -126,26 +126,53 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 		v, err := r.SyncRead(ctxBG(), []byte("lk"))
 		done1 <- res{v, err}
 	}()
-	// tick until read #1 is parked in Lookup (pending emptied, applied
-	// unchanged, lookup blocked): bounded probing via pending map
-	driveUntil(t, ns, "read1 parked", func() bool {
-		r.mu.Lock()
-		np := len(r.pending)
-		r.mu.Unlock()
-		return np == 0
+	// tick until read #1 is parked INSIDE Lookup: pauseSM signals entry
+	// on entered; pending empties slightly earlier (pump delivery), so
+	// wait for the actual gate park, then one more round for the loop
+	// to be fully held.
+	driveUntil(t, ns, "read1 entered Lookup", func() bool {
+		select {
+		case <-ps.entered:
+			return true
+		default:
+			return false
+		}
 	})
+	tickAll(ns, 2)
 	// read #2: submitted while loop is parked; short ctx -> must time out
 	ctx2, cancel2 := context.WithTimeout(ctxBG(), 50*time.Millisecond)
 	defer cancel2()
-	v2, err2 := r.SyncRead(ctx2, []byte("lk"))
+	// read #2 runs in its own goroutine: RequestReadIndex submits with
+	// context.Background (upstream quirk, see report) so the CALL blocks
+	// until the loop frees — the caller ctx must still win the select.
+	type res2 struct {
+		v   any
+		err error
+	}
+	done2 := make(chan res2, 1)
+	go func() {
+		v, err := r.SyncRead(ctx2, []byte("lk2"))
+		done2 <- res2{v, err}
+	}()
+	var v2 any
+	var err2 error
+	select {
+	case rr := <-done2:
+		v2, err2 = rr.v, rr.err
+	case <-time.After(2 * time.Second):
+		t.Fatal("SyncRead ignored caller ctx while RequestReadIndex blocked (S5)")
+	}
 	if !errors.Is(err2, context.DeadlineExceeded) || v2 != nil {
 		t.Fatalf("timed-out SyncRead: v=%v err=%v want (nil, DeadlineExceeded) — no stale value (S5)", v2, err2)
 	}
+	// the timeout branch must clean pending (double-delete): a leaked
+	// entry would let a late Ready be delivered into a dead waiter and,
+	// worse, keeps the map growing across timeouts.
 	r.mu.Lock()
 	np := len(r.pending)
 	r.mu.Unlock()
 	if np != 0 {
-		t.Fatalf("pending not cleaned after timeout: %d (CancelReadIndex path)", np)
+		t.Fatalf("pending not cleaned after timeout: %d (double-delete path)", np)
 	}
 	// release the gate: read #1 completes; the LATE Ready for read #2
 	// (its readIndex was confirmed before cancel) must be dropped.

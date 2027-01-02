@@ -143,14 +143,35 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 	}
 	r.pending[id] = ch
 	r.mu.Unlock()
-	if err := r.g.RequestReadIndex(id); err != nil {
+	// RequestReadIndex submits with context.Background upstream (it
+	// blocks until the loop replies), so race it against the caller ctx
+	// here: S5 requires the caller's deadline to win even while the
+	// loop is busy (finding recorded in reviews/T-43-report.md).
+	reqDone := make(chan error, 1)
+	go func() { reqDone <- r.g.RequestReadIndex(id) }()
+	select {
+	case err := <-reqDone:
+		if err != nil {
+			r.mu.Lock()
+			delete(r.pending, id)
+			err2 := r.err
+			r.mu.Unlock()
+			if err2 != nil {
+				return nil, err2
+			}
+			return nil, err
+		}
+	case <-ctx.Done():
+		r.g.CancelReadIndex(id)
 		r.mu.Lock()
 		delete(r.pending, id)
-		err2 := r.err
 		r.mu.Unlock()
-		if err2 != nil {
-			return nil, err2
-		}
+		return nil, ctx.Err()
+	case <-r.done:
+		r.mu.Lock()
+		delete(r.pending, id)
+		err := r.err
+		r.mu.Unlock()
 		return nil, err
 	}
 	select {

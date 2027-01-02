@@ -336,13 +336,17 @@ func (s *fixedSM) RecoverFromSnapshot(r io.Reader) error {
 }
 
 // pauseSM gates Lookup so a read can be parked deterministically.
+// entered fires once when the gated Lookup is actually entered.
 type pauseSM struct {
 	*testSM
-	gate chan struct{}
+	gate    chan struct{}
+	entered chan struct{}
+	once    sync.Once
 }
 
 func (s *pauseSM) Lookup(cmd []byte) (any, error) {
-	if s.gate != nil {
+	if s.gate != nil && string(cmd) == "lk" {
+		s.once.Do(func() { close(s.entered) })
 		<-s.gate
 	}
 	return s.testSM.Lookup(cmd)
