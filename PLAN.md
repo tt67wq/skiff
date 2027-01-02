@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v35 · 2027-01-02 · 待确认项见 §11（L0–L6 已合入 main（L6 `3d53aa0`）；L7 设计 v2.1 定稿、D-L7-1~5 待拍板、实现待派）
+> 状态：v36 · 2027-01-02 · 待确认项见 §11（L0–L6 已合入 main（L6 `3d53aa0`）；L7 设计 v2.1 定稿、D-L7-1~5 已拍板（照稿）、实现 T-60 已派）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -120,7 +120,7 @@ type StateMachine interface {
 
 ### L7 加固（不新增包）
 
-- 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。设计见 `docs/L7.md` v2.1（D-L7-1~5 待拍板）。
+- 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。设计见 `docs/L7.md` v2.1（D-L7-1~5 已拍板 2027-01-02：照稿）。
 - DoD：1000 个随机种子全部通过（见 §8）。
 
 ## 4. 关键设计决策
@@ -302,3 +302,4 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2027-01-02 v35：**L6 合入 main（`3d53aa0`）**——根包 `skiff`：`config.go` 128 + `host.go` 281 + `cluster.go` 242 = **651 生产行**；`host_test.go` 1406 行，8 顶层测试名。
   T-51 实现 @ `dedcce9`（4/4 自证变异杀）；T-52 评审 **pass** @ `1f48d2b`（P2×1 + P3×7）；T-53 签核 **fail** @ `f6c45a7`（m6/m8/m9/m10 回归存活，全为测试缺口）；
   T-58 补丁 `022ab76`（4 杀手 + m3mid + onMsg 满队/无 leader StaleRead 子测 + P2-1 `startWG` 排空 + closeDone）；T-59 复签 **pass** @ `4c42ead`（10/10 杀）。
+- 2027-01-02 v36：D-L7-1~5 **拍板（照稿）**——1 memstore 包装器+真盘 100 种子抽检；2 group 白盒+根包 host_model；3 ISSUE-51 规避+另设计；4 基准不进 CI；5 5 节点/双 group 各 1/10。L7 实现任务 T-60 已派（fx1）。
