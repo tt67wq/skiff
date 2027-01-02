@@ -148,6 +148,18 @@ parked:
 	if rel != prep {
 		t.Fatalf("Release count = %d, want == prepares %d (exactly once per snapshot)", rel, prep)
 	}
+	// T-44 / m10: KeepOnly runs on EVERY adopt — after >=2 snapshots the
+	// directory must hold exactly the current one (count>=2 means the
+	// last handleSnapDone already passed KeepOnly: stable, not flaky).
+	ss := openSnap(t, n.dir)
+	metas, err := ss.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 1 || metas[0].Index != n.g.Status().Snap {
+		t.Fatalf("snapshot dir after >=2 adopts: %+v (snap=%d), want exactly 1 current file",
+			metas, n.g.Status().Snap)
+	}
 }
 
 // asyncSpontaneousAbort (D-L4-17): WriteTo returns ErrSnapshotAborted on
@@ -448,5 +460,60 @@ func awaitDriveOrFailed(t *testing.T, n *testNode, idx uint64) {
 		}
 		n.tickSure()
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// asyncStopIgnoringSM (T-44 / m13): the SM ignores stop entirely; only
+// cancelWriter's Write interception (§3.11.2 #2 second line of defense)
+// can converge it. Stop must still return, with ErrSnapshotAborted
+// (%w-wrapped), Release exactly once, no fail-stop.
+func asyncStopIgnoringSM(t *testing.T) {
+	sm := newAsyncSM()
+	sm.ignoreStop = true
+	sm.entered = make(chan struct{})
+	writeDone := make(chan error, 1)
+	sm.writeDoneNext = writeDone // install BEFORE Start (first Prepare captures it)
+	n := asyncTestNode(t, sm, asyncSmallCfg(1))
+	nodes := []*testNode{n}
+	tickAll(nodes, 40)
+	for i := 0; ; i++ {
+		proposeWait(t, n, nodes, kv(i))
+		select {
+		case <-sm.entered:
+			goto writing
+		default:
+		}
+		if i > 30 {
+			t.Fatal("WriteTo never entered")
+		}
+	}
+writing:
+	stopped := make(chan error, 1)
+	go func() { stopped <- n.g.Stop() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop never converged: cancelWriter stop interception missing")
+	}
+	select {
+	case werr := <-writeDone:
+		if !errors.Is(werr, ErrSnapshotAborted) {
+			t.Fatalf("WriteTo returned %v, want wrapped ErrSnapshotAborted", werr)
+		}
+	default:
+		t.Fatal("Stop returned before the stop-ignoring writer converged")
+	}
+	_, rel, _ := sm.counters()
+	if rel != 1 {
+		t.Fatalf("Release count = %d, want exactly 1", rel)
+	}
+	if n.g.Status().Failed != nil {
+		t.Fatalf("abort must not fail-stop: %v", n.g.Status().Failed)
+	}
+	if n.g.Stats().SnapshotsFailed < 1 {
+		t.Fatalf("SnapshotsFailed = %d, want >= 1", n.g.Stats().SnapshotsFailed)
 	}
 }

@@ -3,6 +3,7 @@ package group
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"runtime"
 	"strconv"
@@ -40,6 +41,8 @@ type asyncSM struct {
 	writeDone     chan error    // current view's WriteTo return report
 	writeDoneNext chan error    // installed on the NEXT PrepareSnapshot
 	stopWatch     chan struct{} // non-nil: closed when WriteTo's stop closes
+	ignoreStop    bool          // T-44/m13: WriteTo never selects stop; only
+	// cancelWriter's Write interception stops it
 }
 
 func newAsyncSM() *asyncSM { return &asyncSM{testSM: newSM()} }
@@ -112,6 +115,16 @@ func (v *asyncView) write(gate chan struct{}, selfAbort bool, writeErr error, en
 	s := v.sm
 	if entered != nil {
 		s.enteredOnce.Do(func() { close(entered) })
+	}
+	if s.ignoreStop {
+		// T-44 / m13: a stop-ignoring SM — no gate, no stop select; loop
+		// writing until the WRITER returns an error (cancelWriter is the
+		// only thing that can stop us), then %w-wrap per contract.
+		for {
+			if _, err := w.Write(v.data); err != nil {
+				return fmt.Errorf("view write: %w", err)
+			}
+		}
 	}
 	if selfAbort {
 		return ErrSnapshotAborted

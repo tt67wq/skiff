@@ -715,6 +715,7 @@ func TestConcurrentAPIStop(t *testing.T) {
 	}
 	// T-37 v5: Stop converges with an in-flight async writer (G17/G9)
 	t.Run("asyncAbortOnStop", asyncAbortOnStop)
+	t.Run("asyncStopIgnoringSM", asyncStopIgnoringSM)
 }
 
 func TestNotLeaderError(t *testing.T) {
