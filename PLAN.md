@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v31 · 2027-01-02 · 待确认项见 §11（L6 v2 定稿（T-41 fail @ `6c98fb7` 已回灌，待实现）；L4 v5 三签中（T-38/T-39）；L5 待实现）
+> 状态：v32 · 2027-01-02 · 待确认项见 §11（L4 v5 已合入 main（`9cb8a30`）；L5 定稿待实现（T-43）；L6 v2 定稿待实现）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -180,8 +180,8 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
-| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v5 定稿（异步快照，T-35 pass @ `e667e3a`，未实现） |
-| L3 | `internal/raft` | 1890 | — | 24 契约测试（19 验收 + 5 补丁）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 断言；`-race` 全绿 |
+| L4 | `internal/group` | 1722 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）+ v5 异步子测 8 个（G14–G18）；变异 15/15（T-32T2）+ 5/5（T-32R）+ **v5 15/15**（T-39 13 杀 + T-44 补杀 m10/m13，T-45 复签 pass @ `dc73de3`）；`-race` 全绿；docs/L4.md v5 已实现合入（`9cb8a30`） |
+| L3 | `internal/raft` | 1890 | — | 25 契约测试（24 + `TestSnapshotResult` 8 子测）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 + I-snap-1~3 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
 - 基准（M4 Pro / APFS）：`Append` 1 条 + fsync ≈ 4.9 ms；100 条 + fsync ≈ 4.2 ms（每条 42 µs）。
@@ -281,3 +281,9 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
   P2-4 并发 API 子测；P3×5（NewSession 措辞/未知 To/不 close(ticks)/§3.4 引用/fileutil 白名单）；U-1~U-4 全部拍板；
   PLAN §2 `ProposeSession` 改 `error` + 增 `Addr()`、§3 L6「扫描数据目录」→「显式指名恢复」。
   **T-42 复审 pass @ `2a34a7d`**（P1×2/P2×4/P3×5 逐条核对到位；新 P3×3 措辞级 ← 已随手清：`Addr()` 注入备注、§3.5 旧句、§2.2 时态）。
+
+- 2027-01-02 v32：**L4 v5 合入 main（`9cb8a30`）**——T-37 实现（`06cc6f4`，red `ff8a0e9`）+ T-44 测试补丁（`39f9eba`）。
+  三签：T-38 评审 pass @ `5c30326`；T-39 签核 **fail** @ `3ade880`（m10 KeepOnly 无断言 / m13 `cancelWriter` 无测，13/15 杀）；
+  T-44 补 `asyncSingleFlight` 的 `List()==1` 断言 + 新子测 `asyncStopIgnoringSM`（无视 stop 的 SM）；T-45 复签 **pass** @ `dc73de3`
+  （m10/m13/m8/m15 4/4 杀、纯增量零弱化、22/22、`-race` 全绿）。`docs/L3.md` v5 回灌已落（`063da6c`：快照回执制 + I-snap-1~3）。
+  L5 实现任务 T-43（`internal/session`，12 顶层名）已备好待派。
