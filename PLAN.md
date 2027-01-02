@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v32 · 2027-01-02 · 待确认项见 §11（L4 v5 已合入 main（`9cb8a30`）；L5 定稿待实现（T-43）；L6 v2 定稿待实现）
+> 状态：v33 · 2027-01-02 · 待确认项见 §11（L0–L5 已合入 main（L5 `e8d62ca`）；L6 v2 定稿、实现任务 T-51 待派；L7 设计草案中）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -163,11 +163,11 @@ type StateMachine interface {
 | P2 | L2 | TCP 传输回环、重连、丢包注入通过 ✅ 2026-12-31 | 1 周 |
 | P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 ✅ 2027-01-01 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 ✅ 2027-01-02 | 1.5 周 |
-| P5 | L5 | 幂等 + 线性读 + SyncRead 通过 | 1 周 |
+| P5 | L5 | 幂等 + 线性读 + SyncRead 通过 ✅ 2027-01-02 | 1 周 |
 | P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-剩余约 4 周（单人，P5–P7）。P3 已过（2027-01-01）；P4 已过（2027-01-02）：驱动层跑通，接下来是会话/读语义（L5）、宿主（L6）、模型测试（L7）。
+剩余约 3 周（单人，P6–P7）。P5 已过（2027-01-02）：L5 合入；接下来是宿主（L6）、模型测试（L7）。
 
 ## 7. 已完成记录
 
@@ -181,6 +181,7 @@ type StateMachine interface {
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
 | L4 | `internal/group` | 1722 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）+ v5 异步子测 8 个（G14–G18）；变异 15/15（T-32T2）+ 5/5（T-32R）+ **v5 15/15**（T-39 13 杀 + T-44 补杀 m10/m13，T-45 复签 pass @ `dc73de3`）；`-race` 全绿；docs/L4.md v5 已实现合入（`9cb8a30`） |
+| L5 | `internal/session` | 667 | — | 12 契约测试（T-43）；评审 T-47 pass @ `bb3b200`；签核 T-48 **fail** @ `d1a2f7f`（m11/m17 存活）→ T-49 补丁 `d5a4cd2`（P2-1 补偿取消 + P3-1/2/3 + 两条杀手）→ T-50 复签 **pass** @ `3d68796`（13/13 杀）；`-race` 全绿 |
 | L3 | `internal/raft` | 1890 | — | 25 契约测试（24 + `TestSnapshotResult` 8 子测）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 + I-snap-1~3 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
@@ -287,3 +288,10 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
   T-44 补 `asyncSingleFlight` 的 `List()==1` 断言 + 新子测 `asyncStopIgnoringSM`（无视 stop 的 SM）；T-45 复签 **pass** @ `dc73de3`
   （m10/m13/m8/m15 4/4 杀、纯增量零弱化、22/22、`-race` 全绿）。`docs/L3.md` v5 回灌已落（`063da6c`：快照回执制 + I-snap-1~3）。
   L5 实现任务 T-43（`internal/session`，12 顶层名）已备好待派。
+
+- 2027-01-02 v33：**L5 合入 main（`e8d62ca`）**——`internal/session` 667 生产 / 1500 测试行，12 顶层测试名。
+  T-43 实现（red `9011152` → green `fa685d7` + `a5993ae` → 报告 `c95c76d`）；T-47 评审 **pass** @ `bb3b200`（P2×1 + P3×4）；
+  T-48 签核 **fail** @ `d1a2f7f`（m11 缓冲 1、m17 无 leader StaleRead 存活，15/17 杀）；T-49 补丁 `d5a4cd2`
+  （P2-1 读点泄漏补偿取消 + P3-1/2/3 + m11/m17 两条杀手子测）；T-50 复签 **pass** @ `3d68796`（13/13 杀）。
+  新开 ISSUE-54（L4 `RequestReadIndex` 用 `context.Background()` 提交，忙 loop 下调用方 ctx 不可中断；L5 已绕行）。
+  `docs/L5.md` 补 T-47 P3 注记（`71174d8`）。L6 实现任务 T-51 已备好待派。
