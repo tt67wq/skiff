@@ -1293,9 +1293,89 @@ func subtestStaleReadNoLeader(t *testing.T) {
 	}
 }
 
+// gatedSM parks inside RecoverFromSnapshot (called by group.Start when
+// a snapshot exists on disk) so a StartCluster can be held mid-build
+// deterministically (T-52 P2-1).
+type gatedSM struct {
+	*kvSM
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *gatedSM) RecoverFromSnapshot(r io.Reader) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.kvSM.RecoverFromSnapshot(r)
+}
+
 // B (T-52 P2-1): StartCluster in flight || Close — after Close returns
 // the registry must be empty and goroutines converge (no ghost cluster).
 func subtestStartCloseRace(t *testing.T) {
+	// deterministic interleave: seed a snapshot on disk (SnapshotCount=1
+	// run), then the restart's Start parks mid-build inside
+	// RecoverFromSnapshot when Close runs. Without the startWG drain,
+	// Close returns while the Start still registers afterwards.
+	net := mem.New()
+	dir := t.TempDir()
+	seed := newTestHost(t, net, dir, 1, 1)
+	if err := seed.h.StartCluster(ClusterConfig{ClusterID: 1, NodeID: 1,
+		Members: []uint64{1}, Nodes: map[uint64]string{1: "n1"}, SM: newKV(),
+		Raft: RaftConfig{SnapshotCount: 4, SnapshotCatchUpEntries: 1}}); err != nil {
+		t.Fatalf("seed start: %v", err)
+	}
+	sh := []*testHost{seed}
+	tickAll(sh, 40)
+	driveUntil(t, sh, "seed leader", func() bool { _, ok := seed.h.Leader(1); return ok })
+	proposeWait(t, seed, sh, 1, "seed=1")
+	proposeWait(t, seed, sh, 1, "seed=2")
+	proposeWait(t, seed, sh, 1, "seed=3")
+	driveUntil(t, sh, "snapshot taken", func() bool {
+		return clusterStatus(t, seed, 1).Snap >= 1
+	})
+	// StopCluster (not Close): the Host + transport stay alive so the
+	// restart can reuse the same mem node (mem.Node cannot re-Start).
+	if err := seed.h.StopCluster(1, 1); err != nil {
+		t.Fatalf("seed stop: %v", err)
+	}
+	defer seed.h.Close()
+	th := seed
+	gsm := &gatedSM{kvSM: newKV(), entered: make(chan struct{}), release: make(chan struct{})}
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- th.h.StartCluster(ClusterConfig{ClusterID: 1, NodeID: 1,
+			Members: []uint64{1}, Nodes: map[uint64]string{1: "n1"}, SM: gsm})
+	}()
+	select {
+	case <-gsm.entered: // Start is mid-build (recovery)
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartCluster never reached the recovery gate")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- th.h.Close() }()
+	// Close must NOT return while the Start is still in flight.
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned with a StartCluster still in flight (P2-1 window open)")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(gsm.release) // let the Start finish; it must roll back (closed)
+	if err := <-startDone; !errors.Is(err, ErrHostClosed) {
+		t.Fatalf("in-flight Start after Close: %v want ErrHostClosed", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	th.h.mu.Lock()
+	n := len(th.h.clusters)
+	th.h.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("ghost cluster after Close returned (P2-1): %d entries", n)
+	}
+	// stress interleave without gating: 30 rounds, Close must always
+	// leave an empty registry and a finished Start.
 	for i := 0; i < 30; i++ {
 		net := mem.New()
 		th := newTestHost(t, net, t.TempDir(), 1, 1)
@@ -1304,7 +1384,6 @@ func subtestStartCloseRace(t *testing.T) {
 			startDone <- th.h.StartCluster(ClusterConfig{ClusterID: 1, NodeID: 1,
 				Members: []uint64{1}, Nodes: map[uint64]string{1: "n1"}, SM: newKV()})
 		}()
-		// let the start get in flight (variable progress), then Close
 		runtime.Gosched()
 		if err := th.h.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -1317,7 +1396,8 @@ func subtestStartCloseRace(t *testing.T) {
 			t.Fatalf("ghost cluster after Close returned (P2-1): %d entries, iter %d", n, i)
 		}
 	}
-	// goroutine convergence after the stress loop
+	// goroutine convergence after the stress loop (base+2: testing
+	// framework slack, same tolerance as TestHostNoGoroutineLeak).
 	base := runtime.NumGoroutine()
 	deadline := time.Now().Add(2 * time.Second)
 	for runtime.NumGoroutine() > base+2 && time.Now().Before(deadline) {
