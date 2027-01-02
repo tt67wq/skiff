@@ -376,6 +376,8 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 		}
 	})
 
+	t.Run("PumpHoldsChAfterWaiterLeaves", subtestPumpHoldsCh)
+
 }
 
 func TestReaderLifecycle(t *testing.T) {
@@ -440,6 +442,9 @@ func TestStaleRead(t *testing.T) {
 	if err != nil || v != "sv" {
 		t.Fatalf("StaleRead: v=%v err=%v want sv (S6 immediate)", v, err)
 	}
+
+	t.Run("NoLeader", subtestStaleNoLeader)
+
 }
 
 func TestConcurrentReadsAndWrites(t *testing.T) {
@@ -660,4 +665,148 @@ func TestAsyncSnapshotPassthrough(t *testing.T) {
 			t.Fatal("Machine.Close did not forward inner.Close")
 		}
 	})
+}
+
+// ---- T-48 signoff backfill: m11 / m17 killers ----
+
+// m11 killer: pump holds ch (entry deleted) while the waiter has left
+// via ctx — the send must not block the pump. Deterministic order:
+// (1) gate the submit BEFORE RequestReadIndex runs; (2) cancel the
+// waiter — its ctx branch gates inside cancelReadIndex BEFORE the
+// pending delete, so it can never receive from ch again; (3) release
+// the submit: the loop confirms, the pump grabs ch under r.mu, deletes
+// the entry, unlocks, sends — with buffer 1 the send returns instantly,
+// unbuffered it wedges the pump forever; (4) wait for the pump's delete
+// (provably the pump's: the waiter is still gated), release the waiter;
+// (5) a fresh SyncRead must succeed — proving the pump survived.
+func subtestPumpHoldsCh(t *testing.T) {
+	n := single(t, nil)
+	defer n.g.Stop()
+	ns := []*testNode{n}
+	tickAll(ns, 40)
+	driveUntil(t, ns, "leader", func() bool { return n.g.Status().Applied >= 1 })
+	r, err := NewReaderWithSeed(n.g, 4811)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	oldReq, oldCancel := requestReadIndex, cancelReadIndex
+	defer func() { requestReadIndex, cancelReadIndex = oldReq, oldCancel }()
+	submitEntered := make(chan struct{})
+	submitRelease := make(chan struct{})
+	var submitOnce sync.Once
+	requestReadIndex = func(g *group.Group, id uint64) error {
+		submitOnce.Do(func() { close(submitEntered); <-submitRelease })
+		return oldReq(g, id)
+	}
+	ctx, cancel := context.WithCancel(ctxBG())
+	defer cancel()
+	type res struct {
+		v   any
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		v, err := r.SyncRead(ctx, []byte("pk"))
+		done <- res{v, err}
+	}()
+	select {
+	case <-submitEntered: // pending registered, submit parked
+	case <-time.After(3 * time.Second):
+		t.Fatal("submit never entered")
+	}
+	r.mu.Lock()
+	var id uint64
+	for k := range r.pending {
+		id = k
+	}
+	r.mu.Unlock()
+	if id == 0 {
+		t.Fatal("no pending entry")
+	}
+	cancelEntered := make(chan struct{})
+	cancelRelease := make(chan struct{})
+	var cancelOnce sync.Once
+	cancelReadIndex = func(g *group.Group, cid uint64) {
+		if cid == id {
+			cancelOnce.Do(func() { close(cancelEntered); <-cancelRelease })
+		}
+		oldCancel(g, cid)
+	}
+	cancel() // waiter ctx branch: gates BEFORE its pending delete
+	select {
+	case <-cancelEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiter did not enter ctx branch")
+	}
+	close(submitRelease) // loop confirms; pump grabs+deletes+sends
+	driveUntil(t, ns, "pump grabbed ch", func() bool {
+		r.mu.Lock()
+		_, ok := r.pending[id]
+		r.mu.Unlock()
+		return !ok
+	})
+	close(cancelRelease) // waiter leaves for good; ch has no receiver
+	select {
+	case rr := <-done:
+		if !errors.Is(rr.err, context.Canceled) || rr.v != nil {
+			t.Fatalf("gated waiter: v=%v err=%v want (nil, Canceled)", rr.v, rr.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiter never returned after release")
+	}
+	requestReadIndex, cancelReadIndex = oldReq, oldCancel
+	// pump must still be alive: a fresh read must succeed promptly.
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tickAll(ns, 1)
+		}
+	}()
+	defer close(stop)
+	ctx2, cancel2 := context.WithTimeout(ctxBG(), 3*time.Second)
+	defer cancel2()
+	v, err := r.SyncRead(ctx2, []byte("pk"))
+	if err != nil || v != "" {
+		t.Fatalf("pump wedged after abandoned send (m11): v=%v err=%v", v, err)
+	}
+}
+
+// m17 killer: with NO leader, StaleRead must still return the locally
+// applied value immediately (S6 second half). Routing it through
+// SyncRead would time out instead.
+func subtestStaleNoLeader(t *testing.T) {
+	ns := cluster3(t)
+	defer func() {
+		for _, n := range ns {
+			n.g.Stop()
+		}
+	}()
+	lead := waitLeader(t, ns)
+	idx := proposeWait(t, lead, ns, string(EncodePlain([]byte("nl=old"))))
+	var fol *testNode
+	for _, n := range ns {
+		if n != lead {
+			fol = n
+			break
+		}
+	}
+	driveUntil(t, ns, "follower applied", func() bool { return fol.g.Status().Applied >= idx })
+	lead.g.Stop() // no leader anymore
+	r, err := NewReaderWithSeed(fol.g, 4817)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(ctxBG(), 700*time.Millisecond)
+	defer cancel()
+	v, err := r.StaleRead(ctx, []byte("nl"))
+	if err != nil || v != "old" {
+		t.Fatalf("no-leader StaleRead: v=%v err=%v want (old, nil) — must not need a leader (S6)", v, err)
+	}
 }
