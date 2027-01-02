@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v30 · 2027-01-02 · 待确认项见 §11（L5 v3 定稿（T-36 pass @ `fedd224`，待实现 T-38）；L4 v5 实现中 T-37）
+> 状态：v31 · 2027-01-02 · 待确认项见 §11（L6 v2 定稿（T-41 fail @ `6c98fb7` 已回灌，待实现）；L4 v5 三签中（T-38/T-39）；L5 待实现）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -49,9 +49,10 @@ func (h *Host) Close() error
 func (h *Host) StartCluster(cfg ClusterConfig) error
 func (h *Host) StopCluster(clusterID, nodeID uint64) error
 func (h *Host) Propose(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
-func (h *Host) ProposeSession(ctx context.Context, clusterID uint64, s *Session, cmd []byte) (Result, error)
-// 口径（T-36 P3-5）：ProposeSession 的返回值不承载业务结果（重复返 (nil,nil)，docs/L5.md §2.2 C1'）；
-// 签名里的 Result 在 L6 设计时去掉或定为 error。
+func (h *Host) ProposeSession(ctx context.Context, clusterID uint64, s *Session, cmd []byte) error
+// 口径（T-36 P3-5 → docs/L6.md v2 D-L6-6）：返回值不承载业务结果（重复返 (nil,nil)，docs/L5.md §2.2 C1'），
+// 已去掉 Result（v31 回改）；要值走 SyncRead/StaleRead。
+func (h *Host) Addr() string // 共享 transport 实际监听地址（ListenAddr 含 :0 时回填对端地址表；docs/L6.md v2 补，D-L6-12）
 func (h *Host) SyncRead(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) StaleRead(clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) GetSession(ctx context.Context, clusterID uint64) (*Session, error)
@@ -114,7 +115,7 @@ type StateMachine interface {
 ### L6 宿主层 — `host.go` `cluster.go` `config.go`（~600 行）
 
 - 职责：多 group 的注册表与生命周期（StartCluster / StopCluster / Close）、请求路由、
-  启动时扫描数据目录恢复所有 group、配置校验。
+  显式指名恢复（**不扫目录**，v31 回改；D-L6-5）、共享 transport 与 tick 扇出、配置校验。设计见 `docs/L6.md` v2。
 - DoD：2 个以上 group 并行互不影响；Host 重启后所有 group 恢复；关闭干净无残留 goroutine。
 
 ### L7 加固（不新增包）
@@ -272,3 +273,10 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
   其余 no-op 幂等）；Reader 登记表生命周期（`NewReader`/`NewReaderWithSeed` 同登记、`Close`+pump err 退出注销、`r.err` 统一优先：
   `Close`→`ErrReaderClosed`）；§2.1 尾部多余仅 kind 2/3；§6 补 Confirm 负例/WithSeed 拒绝/死 group 注销/session 禁 `t.Parallel`/异步③ 排序
   SM；§7 旧 cid 迟到 register 残留无害；PLAN §12 时间序（v27→v28→v29→v30）与 §2 `ProposeSession` 返回口径（L6 定）；D-L5-9 判成立。
+
+- 2027-01-02 v31：**L6 v2 定稿**（T-41 评审 fail @ `6c98fb7`，P1×2 + P2×4 + P3×5 回灌；D-L6-1~10 成立 + 新增 D-L6-11/12）：
+  P1-1 transport 生命周期入文档（`NewHost` 内 `transport.New`+`tr.Start(h.onMsg)`，注入替身同样 Start，`Host.Addr()`，注入矛盾报错）；
+  P1-2 Join 首启口径（新节点 `Members`=目标成员表含自己 + 全量 Nodes，PreVote 常开保证不涨 term/不当选；上游等待态记 ISSUE-53）；
+  P2-1 投递 goroutine 不死锁论证更正、P2-2 重启 Members 必须与首启一致（initVoters 基底）、P2-3 NumGoroutine 短轮询收敛、
+  P2-4 并发 API 子测；P3×5（NewSession 措辞/未知 To/不 close(ticks)/§3.4 引用/fileutil 白名单）；U-1~U-4 全部拍板；
+  PLAN §2 `ProposeSession` 改 `error` + 增 `Addr()`、§3 L6「扫描数据目录」→「显式指名恢复」。
