@@ -284,3 +284,100 @@ func ctxBG() context.Context { return context.Background() }
 func uvarintOf(v uint64) []byte { return binary.AppendUvarint(nil, v) }
 
 func runtimeStack(buf []byte) int { return runtime.Stack(buf, false) }
+
+// strictSM rejects trailing bytes after its own blob (real SMs on the
+// group recover path get the raw stream, §3.3).
+type strictSM struct{ *testSM }
+
+func (s *strictSM) RecoverFromSnapshot(r io.Reader) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	rd := bytes.NewReader(data)
+	if err := s.testSM.RecoverFromSnapshot(rd); err != nil {
+		return err
+	}
+	if rd.Len() != 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+// shortSM consumes fewer bytes than written, leaving a tail for the
+// Machine-side EOF probe.
+type shortSM struct{ *testSM }
+
+func (s *shortSM) RecoverFromSnapshot(r io.Reader) error {
+	var one [1]byte
+	_, err := r.Read(one[:])
+	return err
+}
+
+// fixedSM has a constant-size snapshot blob (8-byte count), so appending
+// a tail keeps it recoverable and the tail reaches the strict check.
+type fixedSM struct{ *testSM }
+
+func (s *fixedSM) SaveSnapshot(w io.Writer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(len(s.vals)))
+	_, err := w.Write(b[:])
+	return err
+}
+
+func (s *fixedSM) RecoverFromSnapshot(r io.Reader) error {
+	var b [8]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return err
+	}
+	return nil // fixed-size blob: anything after is trailing
+}
+
+// pauseSM gates Lookup so a read can be parked deterministically.
+type pauseSM struct {
+	*testSM
+	gate chan struct{}
+}
+
+func (s *pauseSM) Lookup(cmd []byte) (any, error) {
+	if s.gate != nil {
+		<-s.gate
+	}
+	return s.testSM.Lookup(cmd)
+}
+
+// startGated starts a single-node group whose Machine wraps ps (Lookup
+// gated); n.sm still points at the embedded testSM.
+func startGated(t *testing.T, ps *pauseSM) *testNode {
+	t.Helper()
+	ticks := make(chan struct{}, 1)
+	net := mem.New()
+	node := net.Node(1, 1)
+	mach := Wrap(ps)
+	g, err := group.New(group.Config{
+		ClusterID: 1, NodeID: 1, Dir: t.TempDir(), Peers: map[uint64]string{1: "n1"},
+		Raft: rcfg(1), SM: mach, Transport: node, Ticks: ticks, Salt: 42,
+	})
+	if err != nil {
+		t.Fatalf("group.New: %v", err)
+	}
+	relay := make(chan []wire.Message, 4096)
+	go func() {
+		for msgs := range relay {
+			g.Deliver(msgs)
+		}
+	}()
+	if err := node.Start(func(msgs []wire.Message) {
+		cp := make([]wire.Message, len(msgs))
+		copy(cp, msgs)
+		relay <- cp
+	}); err != nil {
+		t.Fatalf("mem Start: %v", err)
+	}
+	if err := g.Start(); err != nil {
+		t.Fatalf("group Start: %v", err)
+	}
+	return &testNode{g: g, sm: ps.testSM, mach: mach, ticks: ticks, node: node}
+}

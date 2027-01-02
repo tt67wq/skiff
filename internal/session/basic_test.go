@@ -224,8 +224,23 @@ func TestMachineSnapshot(t *testing.T) {
 	})
 	t.Run("trailingExtra", func(t *testing.T) {
 		extra := append(append([]byte(nil), buf.Bytes()...), 0xAB)
-		if err := Wrap(newSM()).RecoverFromSnapshot(bytes.NewReader(extra)); err == nil {
+		// strict SM with a FIXED-size blob: trailing byte survives inner
+		// recover and must be rejected (docs/L5.md §3.3)
+		fsm := &fixedSM{newSM()}
+		fsm.vals["a"] = "1"
+		var fbuf bytes.Buffer
+		if err := Wrap(fsm).SaveSnapshot(&fbuf); err != nil {
+			t.Fatal(err)
+		}
+		fextra := append(append([]byte(nil), fbuf.Bytes()...), 0xAB)
+		if err := Wrap(&fixedSM{newSM()}).RecoverFromSnapshot(bytes.NewReader(fextra)); err == nil {
 			t.Fatal("trailing byte after inner accepted (EOF check)")
+		}
+		_ = extra
+		// Machine-side probe: inner that stops early leaves bytes for
+		// the Machine's 1-byte EOF check -> must error too
+		if err := Wrap(&shortSM{newSM()}).RecoverFromSnapshot(bytes.NewReader(buf.Bytes())); err == nil {
+			t.Fatal("bytes left after inner accepted (Machine EOF probe)")
 		}
 	})
 }

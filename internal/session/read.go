@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"sync"
 
@@ -13,24 +15,194 @@ var (
 	ErrReaderClosed = errors.New("session: reader closed")
 )
 
+var errTrailingSnapshot = errors.New("session: trailing bytes after inner snapshot")
+
 // one Reader per group (§3.4): package-level registry, both constructors.
 var readers = struct {
 	mu sync.Mutex
 	m  map[*group.Group]struct{}
 }{m: make(map[*group.Group]struct{})}
 
+// Reader serves linearizable reads on one group. Concurrent-safe.
+// One per group; Close is idempotent; terminal errors are sticky (§3.4).
 type Reader struct {
 	g       *group.Group
 	mu      sync.Mutex
-	pending map[uint64]chan group.ReadReady
-	err     error
+	pending map[uint64]chan uint64 // id -> ready index (buffered 1)
+	err     error                  // sticky terminal error (Close/Stop/fail)
+	closed  bool
 	seed    uint64
 	counter uint64
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
-func NewReader(g *group.Group) (*Reader, error)                      { return nil, errNotImpl }
-func NewReaderWithSeed(g *group.Group, seed uint64) (*Reader, error) { return nil, errNotImpl }
+func NewReader(g *group.Group) (*Reader, error) {
+	var b [8]byte
+	seed := uint64(0x9E3779B97F4A7C15) // fixed non-zero fallback (D-L5-5)
+	if _, err := rand.Read(b[:]); err == nil {
+		if s := binary.LittleEndian.Uint64(b[:]); s != 0 {
+			seed = s
+		}
+	}
+	return NewReaderWithSeed(g, seed)
+}
 
-func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error)  { return nil, errNotImpl }
-func (r *Reader) StaleRead(ctx context.Context, cmd []byte) (any, error) { return nil, errNotImpl }
-func (r *Reader) Close() error                                           { return errNotImpl }
+func NewReaderWithSeed(g *group.Group, seed uint64) (*Reader, error) {
+	readers.mu.Lock()
+	if _, ok := readers.m[g]; ok {
+		readers.mu.Unlock()
+		return nil, ErrReaderExists
+	}
+	readers.m[g] = struct{}{}
+	readers.mu.Unlock()
+	if seed == 0 {
+		seed = 0x9E3779B97F4A7C15
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Reader{
+		g: g, pending: make(map[uint64]chan uint64),
+		seed: seed, cancel: cancel, done: make(chan struct{}),
+	}
+	go r.pump(ctx)
+	return r, nil
+}
+
+func (r *Reader) deregister() {
+	readers.mu.Lock()
+	delete(readers.m, r.g)
+	readers.mu.Unlock()
+}
+
+// pump is the ONLY NextReady consumer and stays resident until Close or
+// group death (§3.4 P3-4 note): a per-read pump would swallow Readys.
+func (r *Reader) pump(ctx context.Context) {
+	defer close(r.done)
+	for {
+		rr, err := r.g.NextReady(ctx)
+		if err != nil {
+			r.mu.Lock()
+			if r.err == nil {
+				r.err = err
+			}
+			for id, ch := range r.pending {
+				close(ch) // wake all waiters; they re-check r.err
+				delete(r.pending, id)
+			}
+			r.mu.Unlock()
+			r.deregister() // P2-2: group death frees the registry entry
+			return
+		}
+		r.mu.Lock()
+		ch, ok := r.pending[rr.Ctx]
+		if ok {
+			delete(r.pending, rr.Ctx)
+		}
+		r.mu.Unlock()
+		if ok {
+			ch <- rr.Index // buffered 1: never blocks
+		}
+		// !ok: late/timed-out Ready — drop silently
+	}
+}
+
+// nextID: splitmix64(seed+counter), skips 0; monotonic counter keeps ids
+// unique within the process for this Reader (§3.4).
+func (r *Reader) nextID() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		r.counter++
+		z := r.seed + r.counter
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		z ^= z >> 31
+		if z != 0 {
+			return z
+		}
+	}
+}
+
+// SyncRead: ReadIndex confirm -> wait applied -> Lookup (§3.4). Timeout
+// cancels the L3 read (S5); a late Ready is dropped by the pump.
+func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
+	r.mu.Lock()
+	if r.err != nil {
+		err := r.err
+		r.mu.Unlock()
+		return nil, err
+	}
+	r.mu.Unlock()
+	id := r.nextID()
+	ch := make(chan uint64, 1)
+	r.mu.Lock()
+	if r.err != nil { // terminal error raced registration
+		err := r.err
+		r.mu.Unlock()
+		return nil, err
+	}
+	r.pending[id] = ch
+	r.mu.Unlock()
+	if err := r.g.RequestReadIndex(id); err != nil {
+		r.mu.Lock()
+		delete(r.pending, id)
+		err2 := r.err
+		r.mu.Unlock()
+		if err2 != nil {
+			return nil, err2
+		}
+		return nil, err
+	}
+	select {
+	case idx, ok := <-ch:
+		if !ok { // pump exited: terminal error
+			r.mu.Lock()
+			err := r.err
+			r.mu.Unlock()
+			return nil, err
+		}
+		return r.g.LookupAfter(ctx, idx, cmd)
+	case <-ctx.Done():
+		r.g.CancelReadIndex(id) // S5: cancel on timeout
+		r.mu.Lock()
+		delete(r.pending, id)
+		r.mu.Unlock()
+		return nil, ctx.Err()
+	case <-r.done:
+		r.mu.Lock()
+		delete(r.pending, id)
+		err := r.err
+		r.mu.Unlock()
+		return nil, err
+	}
+}
+
+// StaleRead reads the locally applied state immediately; never touches
+// L3 read machinery (S6, CR-3).
+func (r *Reader) StaleRead(ctx context.Context, cmd []byte) (any, error) {
+	r.mu.Lock()
+	if r.err != nil {
+		err := r.err
+		r.mu.Unlock()
+		return nil, err
+	}
+	r.mu.Unlock()
+	return r.g.LookupAfter(ctx, 0, cmd)
+}
+
+// Close stops the pump; idempotent; sticky ErrReaderClosed takes priority
+// over the pump's ctx.Canceled (§3.4 P2-2 unified).
+func (r *Reader) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	r.err = ErrReaderClosed
+	r.mu.Unlock()
+	r.cancel()
+	<-r.done
+	r.deregister()
+	return nil
+}

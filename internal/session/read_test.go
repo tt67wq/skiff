@@ -23,7 +23,7 @@ func TestSyncReadSingleNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	proposeWait(t, n, ns, "k=v1")
+	proposeWait(t, n, ns, string(EncodePlain([]byte("k=v1"))))
 	// SyncRead needs ticks while waiting: drive in background
 	stop := make(chan struct{})
 	go func() {
@@ -43,7 +43,7 @@ func TestSyncReadSingleNode(t *testing.T) {
 	if err != nil || v != "v1" {
 		t.Fatalf("SyncRead: v=%v err=%v want v1 (DoD3/S4)", v, err)
 	}
-	proposeWait(t, n, ns, "k=v2")
+	proposeWait(t, n, ns, string(EncodePlain([]byte("k=v2"))))
 	v, err = r.SyncRead(ctx, []byte("k"))
 	if err != nil || v != "v2" {
 		t.Fatalf("SyncRead latest: v=%v err=%v want v2", v, err)
@@ -65,7 +65,7 @@ func TestSyncReadFollower(t *testing.T) {
 			break
 		}
 	}
-	proposeWait(t, lead, ns, "fk=fv")
+	proposeWait(t, lead, ns, string(EncodePlain([]byte("fk=fv"))))
 	driveUntil(t, ns, "follower applied", func() bool { return fol.g.Status().Applied >= lead.g.Status().Applied })
 	r, err := NewReaderWithSeed(fol.g, 777)
 	if err != nil {
@@ -93,47 +93,75 @@ func TestSyncReadFollower(t *testing.T) {
 }
 
 func TestSyncReadCancelAndLateReady(t *testing.T) {
-	ns := cluster3(t)
-	defer func() {
-		for _, n := range ns {
-			n.g.Stop()
-		}
-	}()
-	lead := waitLeader(t, ns)
-	var fol *testNode
-	for _, n := range ns {
-		if n != lead {
-			fol = n
-			break
-		}
+	// deterministic construction: single node whose Lookup parks on a
+	// gate. A SyncRead reaches Ready, enters LookupAfter and parks the
+	// loop INSIDE Lookup; a second read's Ready then queues up. Cancel
+	// the second read via ctx timeout; release the gate: the late Ready
+	// must be dropped by the pump, not poison a third read.
+	sm := newSM()
+	ps := &pauseSM{testSM: sm, gate: make(chan struct{})}
+	n := startGated(t, ps)
+	defer n.g.Stop()
+	ns := []*testNode{n}
+	tickAll(ns, 40)
+	driveUntil(t, ns, "leader", func() bool { return n.g.Status().Applied >= 1 })
+	// write a value through the plain path (Lookup not involved)
+	idx, err := n.g.Propose(EncodePlain([]byte("lk=lv")))
+	if err != nil {
+		t.Fatal(err)
 	}
-	proposeWait(t, lead, ns, "lk=lv")
-	driveUntil(t, ns, "follower caught up", func() bool { return fol.g.Status().Applied >= lead.g.Status().Applied })
-	r, err := NewReaderWithSeed(fol.g, 555)
+	driveUntil(t, ns, "applied", func() bool { return n.g.Status().Applied >= idx })
+	r, err := NewReaderWithSeed(n.g, 555)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	// freeze the follower loop: stop ticking it AND drain nothing —
-	// its readIndex request goes out via relay only when ticked, so a
-	// read submitted now stays pending until we tick again.
-	ctx, cancel := context.WithTimeout(ctxBG(), 30*time.Millisecond)
-	defer cancel()
-	v, err := r.SyncRead(ctx, []byte("lk"))
-	if !errors.Is(err, context.DeadlineExceeded) || v != nil {
-		t.Fatalf("timed-out SyncRead: v=%v err=%v want (nil, DeadlineExceeded) — no stale value (S5)", v, err)
+	// read #1: parks inside Lookup (loop held), ctx generous
+	type res struct {
+		v   any
+		err error
 	}
-	// CancelReadIndex must have been invoked: white-box check via the
-	// pending map being cleaned (double-delete) — and late Ready must be
-	// dropped, not poison the next read.
+	done1 := make(chan res, 1)
+	go func() {
+		v, err := r.SyncRead(ctxBG(), []byte("lk"))
+		done1 <- res{v, err}
+	}()
+	// tick until read #1 is parked in Lookup (pending emptied, applied
+	// unchanged, lookup blocked): bounded probing via pending map
+	driveUntil(t, ns, "read1 parked", func() bool {
+		r.mu.Lock()
+		np := len(r.pending)
+		r.mu.Unlock()
+		return np == 0
+	})
+	// read #2: submitted while loop is parked; short ctx -> must time out
+	ctx2, cancel2 := context.WithTimeout(ctxBG(), 50*time.Millisecond)
+	defer cancel2()
+	v2, err2 := r.SyncRead(ctx2, []byte("lk"))
+	if !errors.Is(err2, context.DeadlineExceeded) || v2 != nil {
+		t.Fatalf("timed-out SyncRead: v=%v err=%v want (nil, DeadlineExceeded) — no stale value (S5)", v2, err2)
+	}
 	r.mu.Lock()
-	npending := len(r.pending)
+	np := len(r.pending)
 	r.mu.Unlock()
-	if npending != 0 {
-		t.Fatalf("pending not cleaned after timeout: %d", npending)
+	if np != 0 {
+		t.Fatalf("pending not cleaned after timeout: %d (CancelReadIndex path)", np)
 	}
-	// now let the follower run: the cancelled read may produce a late
-	// Ready (L3 heartbeat resend); pump must drop it silently.
+	// release the gate: read #1 completes; the LATE Ready for read #2
+	// (its readIndex was confirmed before cancel) must be dropped.
+	close(ps.gate)
+	select {
+	case r1 := <-done1:
+		if r1.err != nil || r1.v != "lv" {
+			t.Fatalf("read1: v=%v err=%v", r1.v, r1.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("read1 never completed after gate release")
+	}
+	tickAll(ns, 20)
+	// read #3 must be clean (late Ready dropped, not misdelivered)
+	ctx3, cancel3 := context.WithTimeout(ctxBG(), 5*time.Second)
+	defer cancel3()
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -146,13 +174,9 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 		}
 	}()
 	defer close(stop)
-	// give late Ready a chance to arrive, then a fresh read must succeed
-	tickAll(ns, 30)
-	ctx2, cancel2 := context.WithTimeout(ctxBG(), 5*time.Second)
-	defer cancel2()
-	v2, err := r.SyncRead(ctx2, []byte("lk"))
-	if err != nil || v2 != "lv" {
-		t.Fatalf("fresh read after late Ready: v=%v err=%v want lv (not poisoned)", v2, err)
+	v3, err3 := r.SyncRead(ctx3, []byte("lk"))
+	if err3 != nil || v3 != "lv" {
+		t.Fatalf("read3 after late Ready: v=%v err=%v (poisoned)", v3, err3)
 	}
 }
 
@@ -206,7 +230,7 @@ func TestStaleRead(t *testing.T) {
 	ns := []*testNode{n}
 	tickAll(ns, 40)
 	driveUntil(t, ns, "leader", func() bool { return n.g.Status().Applied >= 1 })
-	proposeWait(t, n, ns, "sk=sv")
+	proposeWait(t, n, ns, string(EncodePlain([]byte("sk=sv"))))
 	r, err := NewReaderWithSeed(n.g, 99)
 	if err != nil {
 		t.Fatal(err)
