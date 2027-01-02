@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v29 · 2027-01-02 · 待确认项见 §11（L5 v2 草案评审中 T-36；L4 v5 实现中 T-37；T-35 回灌完成）
+> 状态：v30 · 2027-01-02 · 待确认项见 §11（L5 v3 定稿（T-36 pass @ `fedd224`，待实现 T-38）；L4 v5 实现中 T-37）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -50,6 +50,8 @@ func (h *Host) StartCluster(cfg ClusterConfig) error
 func (h *Host) StopCluster(clusterID, nodeID uint64) error
 func (h *Host) Propose(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) ProposeSession(ctx context.Context, clusterID uint64, s *Session, cmd []byte) (Result, error)
+// 口径（T-36 P3-5）：ProposeSession 的返回值不承载业务结果（重复返 (nil,nil)，docs/L5.md §2.2 C1'）；
+// 签名里的 Result 在 L6 设计时去掉或定为 error。
 func (h *Host) SyncRead(ctx context.Context, clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) StaleRead(clusterID uint64, cmd []byte) (Result, error)
 func (h *Host) GetSession(ctx context.Context, clusterID uint64) (*Session, error)
@@ -264,5 +266,9 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2027-01-02 v25：**T-33 合入**（`3ceffb6`）：ISSUE-52 P3-b 清账——`mergePersists` 的「Commit 取第一个」从集成时序依赖变成合成输入硬断言（`TestEffectOrder/mergePersistsHardState`，不改顶层 22 名）；m1 变异下旧 22 名 21 PASS / 1 FAIL（唯一 FAIL 是新子测），还原 PASS，`ACC_EXIT=0`。
 - 2027-01-02 v26：**issue 归档**：40 条 closed issue 移到 `issues/archive/`（加 `issues/archive/README.md` 索引）；`issues/` 顶层只留 12 条 open + `issues/README.md` 索引（严重程度 + 标题）；`docs/L1.md` 的 3 条路径引用改指 archive。编号不复用，代码注释里的 ISSUE-N 是历史编号。
 - 2027-01-02 v27：**L4 v5 草案**（`docs/L4.md`，T-35 pass @ `e667e3a`，未实现）：针对「同步 `SaveSnapshot` 阻塞 loop」给出「可选 `AsyncSnapshotter` + 快照完成反馈」——`PrepareSnapshot(idx)` 在 loop 上冻结视图、`WriteTo(w, stop)` 写盘移到快照 goroutine（§3.11）；L3 新增 `State.SnapshotResult(idx, ok) []Effect`，`maybeSnapshot` 不再乐观推 `snapMeta`、不再同批出 `CompactBefore`，`snapPendingIdx` 抑重复，`stepInstallSnapshot` 清在途（§10）；`Reset`/`Stop` 经 `cancelPending` 先等回落再继续；`ErrSnapshotAborted` 丢弃重试、其它写错 fail-stop；G1 例外 + G14–G18、R4/R5、D-L4-14~20 经 T-35 判全部成立；未实现 SM 行为与 v4 一致。
-- 2027-01-02 v29：**L5 v2 草案 + 并行派 T-36（L5 v2 文档评审）/ T-37（L4 v5 实现）**：`docs/L5.md` v2（`d4009fa`+`265546e`）回灌 T-34 评审 P2×3（Session 两步法 `Next`/`Confirm`/`inflight`、`GetSession` 等 register apply、`ProposeSession` 重试同 sid）+ P3×6（§2.2 对外契约/未注册写=调用方错误、`encoding/binary`、§3.3 快照四句+EOF 校验+`Close` 转调、每 group 恰一 Reader/`ErrReaderExists`/`readyWait` 不撤销、心跳重发措辞+ctx 唯一性范围=单 group、§6 补 7 行用例、D-L5-8 sentinel error 划掉）+ 新增 §3.6 / D-L5-9 异步快照透传（`Machine` 总是实现 `AsyncSnapshotter`：inner 支持→真异步委托、否则 Prepare 内存序列化降级）；S9 = 可恢复等价（不假设任意 SM 序列化确定）；T-36（fx1 评审）/ T-37（fx2 实现，TDD + docs/L4.md v5 定稿 @ `bbe0a1f`）同波派发。
 - 2027-01-02 v28：**T-35 评审 pass + 回灌**（review `e667e3a`，doc 回灌即本条所在提交）：`docs/L4.md` v5 **定稿**（未实现）——回灌 P2-1 `internal/raft/testutil.go` exec 适配（§10 #7：TakeSnapshot 就地 `SnapshotResult(true)`+`CompactBefore`，既有两用例断言口径不变）、P2-2 `snapMeta` 使用处 6→8（补触发阈值、`membership` 截断基底改论据）、P2-3 `snapDataCache` 失效时机（`doReset`/`handleSnapDone` 显式清）；P3-1~6（`%w` 包装契约、丢弃分支计 `SnapshotsFailed`、`asyncDowngradedComplete` + Release 计数断言、不重触发角落 + L6 看门狗、计数口径 + G6/G17 口径、L3 新测顶层名口径）；D-L4-14~20 全成立；PLAN §12 v27/v26 时间序订正。
+- 2027-01-02 v29：**L5 v2 草案 + 并行派 T-36（L5 v2 文档评审）/ T-37（L4 v5 实现）**：`docs/L5.md` v2（`d4009fa`+`265546e`）回灌 T-34 评审 P2×3（Session 两步法 `Next`/`Confirm`/`inflight`、`GetSession` 等 register apply、`ProposeSession` 重试同 sid）+ P3×6（§2.2 对外契约/未注册写=调用方错误、`encoding/binary`、§3.3 快照四句+EOF 校验+`Close` 转调、每 group 恰一 Reader/`ErrReaderExists`/`readyWait` 不撤销、心跳重发措辞+ctx 唯一性范围=单 group、§6 补 7 行用例、D-L5-8 sentinel error 划掉）+ 新增 §3.6 / D-L5-9 异步快照透传（`Machine` 总是实现 `AsyncSnapshotter`：inner 支持→真异步委托、否则 Prepare 内存序列化降级）；S9 = 可恢复等价（不假设任意 SM 序列化确定）；T-36（fx1 评审）/ T-37（fx2 实现，TDD + docs/L4.md v5 定稿 @ `bbe0a1f`）同波派发。
+- 2027-01-02 v30：**L5 v3 定稿**（T-36 pass @ `fedd224`，回灌 P2×2 + P3×5）：`Confirm(sid)` 边界写死（仅 `sid==inflight` 生效、
+  其余 no-op 幂等）；Reader 登记表生命周期（`NewReader`/`NewReaderWithSeed` 同登记、`Close`+pump err 退出注销、`r.err` 统一优先：
+  `Close`→`ErrReaderClosed`）；§2.1 尾部多余仅 kind 2/3；§6 补 Confirm 负例/WithSeed 拒绝/死 group 注销/session 禁 `t.Parallel`/异步③ 排序
+  SM；§7 旧 cid 迟到 register 残留无害；PLAN §12 时间序（v27→v28→v29→v30）与 §2 `ProposeSession` 返回口径（L6 定）；D-L5-9 判成立。
