@@ -42,7 +42,9 @@ func (h *Host) StartCluster(cfg ClusterConfig) error {
 		h.mu.Unlock()
 		return ErrClusterExists
 	}
+	h.startWG.Add(1) // Close drains in-flight starts (T-52 P2-1)
 	h.mu.Unlock()
+	defer h.startWG.Done()
 	c := &cluster{
 		cfg:         cfg,
 		ticks:       make(chan struct{}, 1),
@@ -133,6 +135,9 @@ func (h *Host) stopCluster(c *cluster) error {
 }
 
 // Propose wraps cmd in a plain envelope and waits for apply (§2.1.1).
+// Client exit: encode session.EncodeUnregister(clientID) and Propose it
+// so the dedup table entry is reclaimed (§2.1.1; Host does not do this
+// automatically — the caller decides when a client is gone).
 func (h *Host) Propose(ctx context.Context, clusterID uint64, cmd []byte) (Result, error) {
 	c, err := h.lookup(clusterID)
 	if err != nil {

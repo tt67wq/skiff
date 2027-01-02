@@ -630,13 +630,12 @@ func TestHostProposeAndRead(t *testing.T) {
 		if err != nil || got != "v1" {
 			t.Fatalf("StaleRead: %v %v", got, err)
 		}
-		// H4: SM only ever saw payload, never an envelope prefix
+		// H4 hard (T-52 P3-6): SM saw EXACTLY the sent payloads, byte for
+		// byte — any envelope prefix/suffix changes len or content.
 		sm.mu.Lock()
 		defer sm.mu.Unlock()
-		for _, cmd := range sm.seen {
-			if len(cmd) > 0 && cmd[0] < 4 && !bytesContainsEq(cmd) {
-				t.Fatalf("SM saw envelope-looking cmd %q (H4)", cmd)
-			}
+		if len(sm.seen) != 1 || string(sm.seen[0]) != "k=v1" {
+			t.Fatalf("H4: SM saw %d cmds %q, want exactly [k=v1]", len(sm.seen), sm.seen)
 		}
 	})
 	t.Run("notLeader", func(t *testing.T) {

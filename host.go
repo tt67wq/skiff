@@ -38,6 +38,9 @@ type Host struct {
 	tickDone  chan struct{}
 	tickWG    sync.WaitGroup
 	deliverWG sync.WaitGroup
+	startWG   sync.WaitGroup // in-flight StartCluster; Close drains it (T-52 P2-1)
+	closeDone chan struct{}  // closed when the FIRST Close fully finished
+	firstErr  error
 
 	droppedUnknown uint64
 	droppedFull    map[uint64]uint64
@@ -56,6 +59,7 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		cfg:         cfg,
 		clusters:    make(map[uint64]*cluster),
 		tickDone:    make(chan struct{}),
+		closeDone:   make(chan struct{}),
 		droppedFull: make(map[uint64]uint64),
 	}
 	if cfg.Transport != nil {
@@ -195,16 +199,27 @@ func (h *Host) Leader(clusterID uint64) (uint64, bool) {
 	return c.g.Leader()
 }
 
-// Close is idempotent: mark closed, stop every cluster serially (first
-// error kept, all stopped), stop transport, stop fan-out, wait for all
-// deliver goroutines (§3.5).
+// Close is idempotent: mark closed, drain in-flight StartCluster calls,
+// stop every cluster serially (first error kept, all stopped), stop
+// transport, stop fan-out, wait for all deliver goroutines (§3.5).
+// Concurrent callers ALL wait for the first Close to finish before
+// returning (T-52 P2-1: "Close returned => resources reclaimed" holds
+// for every caller, not just the first).
 func (h *Host) Close() error {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return nil
+		<-h.closeDone // concurrent Close waits for the first to finish
+		return h.closeErr()
 	}
 	h.closed = true
+	h.mu.Unlock()
+	// Drain in-flight StartCluster: after closed is set, any Start that
+	// already passed its first check sees closed at registration and
+	// rolls back; startWG.Wait guarantees no Start is still building
+	// when we snapshot the registry (no ghost cluster after Close).
+	h.startWG.Wait()
+	h.mu.Lock()
 	cs := make([]*cluster, 0, len(h.clusters))
 	for _, c := range h.clusters {
 		cs = append(cs, c)
@@ -221,7 +236,17 @@ func (h *Host) Close() error {
 	close(h.tickDone)
 	h.tickWG.Wait()
 	h.deliverWG.Wait()
+	h.mu.Lock()
+	h.firstErr = firstErr
+	h.mu.Unlock()
+	close(h.closeDone)
 	return firstErr
+}
+
+func (h *Host) closeErr() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.firstErr
 }
 
 // GetSession registers a fresh client and waits for the register entry
