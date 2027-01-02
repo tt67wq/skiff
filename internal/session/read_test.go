@@ -300,22 +300,36 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 			}
 		}()
 		lead := waitLeader(t, ns)
-		proposeWait(t, lead, ns, string(EncodePlain([]byte("iso=v"))))
+		idx := proposeWait(t, lead, ns, string(EncodePlain([]byte("iso=v"))))
 		var fol *testNode
 		for _, n := range ns {
-			if n != lead {
+			if n != lead && fol == nil {
 				fol = n
-				net.Partition(1, lead.g.Status().NodeID, n.g.Status().NodeID)
 			}
 		}
+		// catch-up BEFORE partitioning (ticks alone drive replication)
 		driveUntil(t, ns, "follower applied", func() bool {
-			return fol.g.Status().Applied >= lead.g.Status().Applied
+			return fol.g.Status().Applied >= idx
 		})
+		// full isolation of the reader node: leader AND peer cut.
+		// Message delivery wakes the loop without ticks, so leaving the
+		// peer reachable would let the ticked follower collect a vote
+		// and legitimately become leader (observed under -race).
+		for _, n := range ns {
+			if n != fol {
+				net.Partition(1, fol.g.Status().NodeID, n.g.Status().NodeID)
+			}
+		}
 		r, err := NewReaderWithSeed(fol.g, 4902)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer r.Close()
+		// Tick ONLY the follower under test: fully isolated (leader and
+		// peer cut), it campaigns but can never collect a vote, so no
+		// leader can confirm the read. Ticking all nodes / leaving the
+		// peer reachable would let a new leader emerge and the read
+		// would legitimately succeed (observed under -race).
 		stop := make(chan struct{})
 		go func() {
 			for {
@@ -324,7 +338,7 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 					return
 				default:
 				}
-				tickAll(ns, 1)
+				fol.tickSure()
 			}
 		}()
 		defer close(stop)
