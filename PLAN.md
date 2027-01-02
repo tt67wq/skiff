@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v23 · 2027-01-01 · 待确认项见 §11
+> 状态：v27 · 2027-01-02 · 待确认项见 §11（L4 v5 草案 D-L4-14~20 待评审 T-35）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -33,7 +33,7 @@ skiff 用 Go 重写**最小功能集合**的多 group Raft 共识库：
 | protobuf 生成代码 | 手写 varint 编码，消息种类 ~12 种 |
 | 压缩（snappy） | 日志与快照不压缩 |
 | metrics / 限流 / 事件监听 | 首版不做可观测性 |
-| 并发状态机 / 磁盘状态机 | 只保留内存版 `StateMachine` 接口 |
+| 并发状态机 / 磁盘状态机 | 只保留内存版 `StateMachine` 接口（L4 v5 可选 `AsyncSnapshotter` 只把快照写盘移出 loop，不是并发状态机，待评审） |
 | snapshot streaming / chunk | 快照走普通分片消息 |
 | Quiesce / leadership transfer / TLS | 后续按需加 |
 | 兼容 dragonboat 的 API 与 pebble 格式 | 明确不需要 |
@@ -177,7 +177,7 @@ type StateMachine interface {
 | L1 | `internal/snapshot` | 189 | 76.8% | 原子替换、旧快照保留、坏文件跳过 |
 | L1 | `internal/meta` | 79 | 76.5% | 往返、覆盖写、损坏报错 |
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
-| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v4 |
+| L4 | `internal/group` | 1528 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）；变异 15/15（T-32T2）+ 5/5（T-32R）；`-race` 全绿；docs/L4.md v5 草案（异步快照，待评审 T-35，未实现） |
 | L3 | `internal/raft` | 1890 | — | 24 契约测试（19 验收 + 5 补丁）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
@@ -262,4 +262,5 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2027-01-01 v21：**二次瘦身**：§11.1 的 14 条长表压成速查表（详版在 `docs/L3.md` §9）；§3 删已完成的 L2 小节、Effect 名单改指 `docs/L3.md` §1.3；§7 补 L2 一行；§6 标 P2 完成、剩余工期订正；§12 旧条目压缩；头条状态行订正 v11 → v21；派 T-27（fx1 审 `docs/L3.md`）
 - 2027-01-01 v24：**T-30 补丁链合入**（`0b25f71`）：T-29 审计（`99622e4`）发现 ISSUE-46（已提交前缀可截断，high）/ ISSUE-47（Remove-self 窗口 self 票，medium）/ ISSUE-48（高 term RequestVote 重置计时，low，记账未派）→ T-30（红 `afb7511` → 绿 `d9faf3c`：Reject 形态守卫 `Hint=commitIndex` + `maybeCommitLeader`/`recordRead` self 票查 voters）→ T-30T 判 fail（m2「Hint→LastIndex」变异存活）→ T-30P `36f29c8` 补「未提交尾部」边界场景杀 m2 → T-30R pass（P3-1 混合序缺口、P3-3 非 voter 竞选、P3-2 Hint 回路备忘）→ T-30P2 `1d5ffec`（P3-3 `Tick` 加 `!voters[s.id]` 守卫 + P3-1 混合序回归钉，红 `ca4297a`）→ T-30R2 + T-30T2 双 pass @ `1d5ffec`（7/7 变异杀：m1/m1'/m2/m3/m4/m5/m6）→ 合入 `0b25f71`（24 契约测试 = 19 验收 + 5 补丁；生产 10 文件 1890 行）；`docs/L3.md` §3.3 补「已提交前缀不可截断」+ Hint 回路语义、§3.7 补 dying 窗口 self 不计票 / Propose 裁定 / 非 voter 不竞选 / 已提交配置不可截断；ISSUE-46/47 closed
 - 2027-01-02 v25：**T-33 合入**（`3ceffb6`）：ISSUE-52 P3-b 清账——`mergePersists` 的「Commit 取第一个」从集成时序依赖变成合成输入硬断言（`TestEffectOrder/mergePersistsHardState`，不改顶层 22 名）；m1 变异下旧 22 名 21 PASS / 1 FAIL（唯一 FAIL 是新子测），还原 PASS，`ACC_EXIT=0`。
+- 2027-01-02 v27：**L4 v5 草案**（`docs/L4.md`，待评审 T-35，未实现）：针对「同步 `SaveSnapshot` 阻塞 loop」给出「可选 `AsyncSnapshotter` + 快照完成反馈」——`PrepareSnapshot(idx)` 在 loop 上冻结视图、`WriteTo(w, stop)` 写盘移到快照 goroutine（§3.11）；L3 新增 `State.SnapshotResult(idx, ok) []Effect`，`maybeSnapshot` 不再乐观推 `snapMeta`、不再同批出 `CompactBefore`，`snapPendingIdx` 抑重复，`stepInstallSnapshot` 清在途（§10）；`Reset`/`Stop` 经 `cancelPending` 先等回落再继续；`ErrSnapshotAborted` 丢弃重试、其它写错 fail-stop；G1 例外 + G14–G18、R4/R5、D-L4-14~20 待拍板；未实现 SM 行为与 v4 一致。
 - 2027-01-02 v26：**issue 归档**：40 条 closed issue 移到 `issues/archive/`（加 `issues/archive/README.md` 索引）；`issues/` 顶层只留 12 条 open + `issues/README.md` 索引（严重程度 + 标题）；`docs/L1.md` 的 3 条路径引用改指 archive。编号不复用，代码注释里的 ISSUE-N 是历史编号。
