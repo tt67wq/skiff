@@ -224,6 +224,11 @@ func TestSnapshotAndCompaction(t *testing.T) {
 	if fi <= 1 {
 		t.Fatalf("FirstIndex not advanced: %d", fi)
 	}
+	// T-37 v5 async snapshot subtests (docs/L4.md §7)
+	t.Run("asyncOffloadsLoop", asyncOffloadsLoop)
+	t.Run("asyncSingleFlight", asyncSingleFlight)
+	t.Run("asyncSpontaneousAbort", asyncSpontaneousAbort)
+	t.Run("asyncDowngradedComplete", asyncDowngradedComplete)
 }
 
 // openWalReal opens the real wal (bypasses any test seam).

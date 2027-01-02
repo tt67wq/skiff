@@ -583,6 +583,9 @@ func TestFailStop(t *testing.T) {
 			}
 		})
 	}
+	// T-37 v5: async failure boundary (D-L4-17)
+	t.Run("asyncWriteErrorFailStop", asyncWriteErrorFailStop)
+	t.Run("asyncPrepareErrorFailStop", asyncPrepareErrorFailStop)
 }
 
 func TestSingleNodeTicksElect(t *testing.T) {
@@ -710,6 +713,8 @@ func TestConcurrentAPIStop(t *testing.T) {
 	if err := n.g.Stop(); err != nil {
 		t.Fatalf("idempotent Stop: %v", err)
 	}
+	// T-37 v5: Stop converges with an in-flight async writer (G17/G9)
+	t.Run("asyncAbortOnStop", asyncAbortOnStop)
 }
 
 func TestNotLeaderError(t *testing.T) {

@@ -69,6 +69,8 @@ type Stats struct {
 	InboxBlocks    uint64
 	OverlayHits    uint64
 	DroppedDeliver uint64
+	SnapshotsTaken uint64 // adopted async/sync snapshots (v5 D-L4-20)
+	SnapshotsFailed uint64 // aborted or discarded snapshots (v5 D-L4-20)
 }
 
 var (
@@ -171,6 +173,24 @@ type Group struct {
 	roundValues map[uint64]any
 
 	snapDataCache *wire.Snapshot // per-round InstallSnapshot data cache
+
+	// v5 async snapshot (docs/L4.md §3.11): loop-only in-flight state +
+	// completion events (third select input).
+	snapPending *pendingSnap
+	snapDoneCh  chan snapDone
+}
+
+// pendingSnap tracks one in-flight async snapshot (§3.11.2).
+type pendingSnap struct {
+	meta storage.SnapshotMeta
+	view SnapshotView
+	stop chan struct{}
+}
+
+// snapDone is the worker's completion event (§3.11.2).
+type snapDone struct {
+	idx uint64
+	err error
 }
 
 type applyResult struct {
@@ -206,6 +226,7 @@ func New(cfg Config) (*Group, error) {
 		done:     make(chan struct{}),
 		waiters:  make(map[uint64][]chan applyResult),
 		awaiters: make(map[uint64][]chan error),
+		snapDoneCh: make(chan snapDone, 1),
 		sender:   cfg.Transport,
 	}
 	g.status.NodeID = cfg.NodeID
