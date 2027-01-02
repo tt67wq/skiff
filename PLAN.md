@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v34 · 2027-01-02 · 待确认项见 §11（L0–L5 已合入 main（L5 `e8d62ca`）；L6 实现已交 T-51 @ `dedcce9`（T-52 评审 pass、T-53 签核中）；L7 设计 v2.1 定稿入 main（D-L7-1~5 待拍板））
+> 状态：v35 · 2027-01-02 · 待确认项见 §11（L0–L6 已合入 main（L6 `3d53aa0`）；L7 设计 v2.1 定稿、D-L7-1~5 待拍板、实现待派）
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -164,10 +164,10 @@ type StateMachine interface {
 | P3 | L3 | **内存 3 节点集群**选主（含 PreVote）+ 复制跑通，不变量全过 ✅ 2027-01-01 | 1.5 周 |
 | P4 | L4 | 单 group 端到端 + 重启恢复；3 节点真 TCP 可用 ✅ 2027-01-02 | 1.5 周 |
 | P5 | L5 | 幂等 + 线性读 + SyncRead 通过 ✅ 2027-01-02 | 1 周 |
-| P6 | L6 | 多 group 并行 + Host 重启恢复 | 1 周 |
+| P6 | L6 | 多 group 并行 + Host 重启恢复 ✅ 2027-01-02 | 1 周 |
 | P7 | L7 | 模型测试 1000 轮 + 故障注入 + 基准 | 2 周 |
 
-剩余约 3 周（单人，P6–P7）。P5 已过（2027-01-02）：L5 合入；接下来是宿主（L6）、模型测试（L7）。
+剩余约 2 周（单人，P7）。P6 已过（2027-01-02）：L6 合入；接下来是模型测试（L7）。
 
 ## 7. 已完成记录
 
@@ -182,6 +182,7 @@ type StateMachine interface {
 | L1 | `internal/storage/memstore` | 308 | 77.9% | 故障注入钩子 `FailAppendN/FailSyncN/FailTruncN/FailSaveN` |
 | L4 | `internal/group` | 1722 | — | 22 契约测试（21 验收 + `TestProposalRoundWaitValues`）+ T-33 子测（`mergePersistsHardState`）+ v5 异步子测 8 个（G14–G18）；变异 15/15（T-32T2）+ 5/5（T-32R）+ **v5 15/15**（T-39 13 杀 + T-44 补杀 m10/m13，T-45 复签 pass @ `dc73de3`）；`-race` 全绿；docs/L4.md v5 已实现合入（`9cb8a30`） |
 | L5 | `internal/session` | 667 | — | 12 契约测试（T-43）；评审 T-47 pass @ `bb3b200`；签核 T-48 **fail** @ `d1a2f7f`（m11/m17 存活）→ T-49 补丁 `d5a4cd2`（P2-1 补偿取消 + P3-1/2/3 + 两条杀手）→ T-50 复签 **pass** @ `3d68796`（13/13 杀）；`-race` 全绿 |
+| L6 | `skiff`（根包） | 651 | — | 8 契约测试（T-51）；评审 T-52 pass @ `1f48d2b`（P2×1：StartCluster‖Close 竞态 + P3×7）；签核 T-53 **fail** @ `f6c45a7`（m6/m8/m9/m10 存活）→ T-58 补丁 `022ab76`（4 杀手子测 + m3mid + P2-1 startWG + P3-2/4/6）→ T-59 复签 **pass** @ `4c42ead`（10/10 杀）；`-race` 全绿 |
 | L3 | `internal/raft` | 1890 | — | 25 契约测试（24 + `TestSnapshotResult` 8 子测）；变异 12/12（T-28T2）+ 7/7（T-30T2 @ `1d5ffec`）；I1–I9 + I-snap-1~3 断言；`-race` 全绿 |
 
 - 全量校验：`gofmt -l .` 干净、`go vet ./...` 通过、`go test ./... -race -count=1` 通过。
@@ -298,3 +299,6 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
 - 2027-01-02 v34：**L7 设计 v2.1 定稿并入 main**（`docs/L7.md` 369 行）——T-46 v1 @ `08b5986`；T-54 评审 **fail** @ `363539c`（P1×2：memstore 复用在 g.Stop 关 log 后不可行、session→group 单向依赖使 group 包测试不能 import session；P2×4 + P3×5）；
   T-55 v2 @ `237405b` 全 11 条回灌；T-56 复审 **pass** @ `b487a29`（P3×3：崩溃点 ① 行映射方向相反等）；T-57 v2.1 @ `9b6ef14` 微修。D-L7-1~5 全部评审可拍、待 user 拍板。
   L6：T-51 实现 @ `dedcce9`（生产 621 行 + host_test 1128 行，8 顶层、4/4 变异杀）；T-52 评审 **pass** @ `1f48d2b`（P2×1：StartCluster‖Close 竞态留活 cluster；P3×7）；T-53 签核进行中。
+- 2027-01-02 v35：**L6 合入 main（`3d53aa0`）**——根包 `skiff`：`config.go` 128 + `host.go` 281 + `cluster.go` 242 = **651 生产行**；`host_test.go` 1406 行，8 顶层测试名。
+  T-51 实现 @ `dedcce9`（4/4 自证变异杀）；T-52 评审 **pass** @ `1f48d2b`（P2×1 + P3×7）；T-53 签核 **fail** @ `f6c45a7`（m6/m8/m9/m10 回归存活，全为测试缺口）；
+  T-58 补丁 `022ab76`（4 杀手 + m3mid + onMsg 满队/无 leader StaleRead 子测 + P2-1 `startWG` 排空 + closeDone）；T-59 复签 **pass** @ `4c42ead`（10/10 杀）。
