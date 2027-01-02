@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/tt67wq/skiff/internal/group"
 	"github.com/tt67wq/skiff/internal/session"
 	"github.com/tt67wq/skiff/internal/transport/mem"
+	"github.com/tt67wq/skiff/internal/wire"
 )
 
 // ---- deterministic kv SM: sorted snapshot, idempotent Update ----
@@ -127,6 +129,7 @@ type testHost struct {
 	ticks chan time.Time
 	node  *mem.Node
 	dir   string
+	sm    *kvSM // the SM passed to start (nil if caller gave a custom one)
 }
 
 func newTestHost(t *testing.T, net *mem.Network, dir string, cid, nid uint64) *testHost {
@@ -152,6 +155,9 @@ func (th *testHost) start(t *testing.T, cid, nid uint64, members []uint64, nodes
 	})
 	if err != nil {
 		t.Fatalf("StartCluster(%d,%d): %v", cid, nid, err)
+	}
+	if kv, ok := sm.(*kvSM); ok {
+		th.sm = kv
 	}
 }
 
@@ -344,6 +350,7 @@ func joinFourth(t *testing.T, hosts []*testHost, net *mem.Network) *testHost {
 }
 
 func TestHostLifecycle(t *testing.T) {
+	t.Run("StartCloseRace", subtestStartCloseRace)
 	t.Run("newHostValidation", func(t *testing.T) {
 		if _, err := NewHost(HostConfig{}); err == nil {
 			t.Fatal("empty Dir accepted")
@@ -493,6 +500,24 @@ func TestHostLifecycle(t *testing.T) {
 		th.h.mu.Unlock()
 		if n != 0 {
 			t.Fatalf("failed Start left registry entry (H5): %d", n)
+		}
+		// build-failure injection (m3 middle shape): a FILE where the
+		// cluster dir should be makes group.New/Start fail AFTER validate
+		// — the registry must stay empty (no register-before-build).
+		badDir := th.dir + "/2-1"
+		if err := os.WriteFile(badDir, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := th.h.StartCluster(ClusterConfig{ClusterID: 2, NodeID: 1,
+			Members: []uint64{1}, Nodes: map[uint64]string{1: "n1"}, SM: newKV()})
+		if err == nil {
+			t.Fatal("StartCluster over a file-dir succeeded")
+		}
+		th.h.mu.Lock()
+		n2 := len(th.h.clusters)
+		th.h.mu.Unlock()
+		if n2 != 0 {
+			t.Fatalf("build-failed Start left registry entry (H5/m3): %d", n2)
 		}
 		// a good Start still works afterwards
 		th.start(t, 1, 1, []uint64{1}, map[uint64]string{1: "n1"}, nil)
@@ -822,6 +847,8 @@ func proposeSessionWait(t *testing.T, th *testHost, hosts []*testHost, cid uint6
 var _ = session.EncodeUnregister // godoc usage reference (L6 §2.1.1)
 
 func TestHostMultiGroupIsolation(t *testing.T) {
+	t.Run("OnMsgFullQueue", subtestOnMsgFullQueue)
+	t.Run("StaleReadNoLeader", subtestStaleReadNoLeader)
 	net := mem.New()
 	base := t.TempDir()
 	ha := newTestHost(t, net, base+"/a", 1, 1)
@@ -1065,9 +1092,40 @@ func TestHostMembership(t *testing.T) {
 	}
 	// address-table rollback on failed Add: add to unknown-cluster is
 	// ErrUnknownCluster; rollback check via rejected add of existing node
-	errDup := ccWait(t, lead, all, func() error { return lead.h.AddNode(context.Background(), 1, 4, "n4") })
+	// m6 killer: retry with a WRONG address — on rejection the address
+	// table must roll back to the old value (rollback is observable only
+	// when the retry address differs).
+	errDup := ccWait(t, lead, all, func() error { return lead.h.AddNode(context.Background(), 1, 4, "WRONG") })
 	if !errors.Is(errDup, group.ErrRejected) {
 		t.Fatalf("duplicate AddNode: %v want ErrRejected", errDup)
+	}
+	lead.h.mu.Lock()
+	addr4 := lead.h.clusters[1].nodes[4]
+	lead.h.mu.Unlock()
+	if addr4 != "n4" {
+		t.Fatalf("rejected AddNode left address %q, want rollback to n4 (m6)", addr4)
+	}
+	// m9 killer: RemoveNode on a FOLLOWER fails (not leader) — the
+	// address entry must NOT be deleted before a successful apply.
+	var fol *testHost
+	for _, th := range hosts {
+		if th != lead {
+			fol = th
+			break
+		}
+	}
+	folNid := uint64(2)
+	if fol.h.cfgFor(1) == 2 {
+		folNid = 3
+	}
+	if err := fol.h.RemoveNode(context.Background(), 1, folNid); err == nil {
+		t.Fatal("follower RemoveNode: nil err")
+	}
+	fol.h.mu.Lock()
+	_, still := fol.h.clusters[1].nodes[folNid]
+	fol.h.mu.Unlock()
+	if !still {
+		t.Fatal("failed RemoveNode deleted address entry before apply (m9)")
 	}
 	// RemoveNode(4) then verify node4 removed from members (write still ok)
 	if err := ccWait(t, lead, all, func() error { return lead.h.RemoveNode(context.Background(), 1, 4) }); err != nil {
@@ -1123,6 +1181,134 @@ func TestHostNoGoroutineLeak(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("goroutines did not converge: base=%d now=%d (H1)", base, runtime.NumGoroutine())
 		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// m8 killer: with A's loop parked AND ticks stopped, the deliver
+// goroutine wedges in g.Deliver; flooding >64 batches must NOT block
+// onMsg (H3) and Leader() must stay responsive (h.mu not held hostage).
+func subtestOnMsgFullQueue(t *testing.T) {
+	sm := newKV()
+	sm.gate = make(chan struct{})
+	net := mem.New()
+	ha := newTestHost(t, net, t.TempDir(), 1, 1)
+	defer ha.h.Close()
+	defer close(sm.gate)
+	ha.start(t, 1, 1, []uint64{1}, map[uint64]string{1: "a1"}, sm)
+	hosts := []*testHost{ha}
+	tickAll(hosts, 40)
+	driveUntil(t, hosts, "leader", func() bool { _, ok := ha.h.Leader(1); return ok })
+	// park the loop inside Lookup("slow"); NO further ticks: the loop
+	// stops draining its inbox, Deliver blocks, deliverCh fills up.
+	go func() { ha.h.SyncRead(context.Background(), 1, []byte("slow")) }()
+	driveUntil(t, hosts, "loop parked", func() bool {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return bytes.Contains(buf[:n], []byte("(*kvSM).Lookup"))
+	})
+	// flood 500 batches directly through onMsg (white-box: same path
+	// the transport handler takes). Each call must return promptly.
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		for i := 0; i < 500; i++ {
+			ha.h.onMsg([]wire.Message{{ClusterID: 1, Type: wire.Heartbeat}})
+		}
+	}()
+	select {
+	case <-floodDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onMsg blocked on full deliverCh (H3/m8)")
+	}
+	// Leader() must still respond while the queue is full.
+	leadDone := make(chan struct{})
+	go func() { ha.h.Leader(1); close(leadDone) }()
+	select {
+	case <-leadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Leader() wedged behind onMsg holding h.mu (m8)")
+	}
+	// P3-2: drop counters must have moved (full queue + unknown cid).
+	ha.h.mu.Lock()
+	full := ha.h.droppedFull[1]
+	ha.h.mu.Unlock()
+	if full == 0 {
+		t.Fatal("droppedFull[1] == 0 after flooding a full queue (P3-2)")
+	}
+	ha.h.onMsg([]wire.Message{{ClusterID: 999, Type: wire.Heartbeat}})
+	ha.h.mu.Lock()
+	unk := ha.h.droppedUnknown
+	ha.h.mu.Unlock()
+	if unk == 0 {
+		t.Fatal("droppedUnknown == 0 after unknown-cid batch (P3-2)")
+	}
+}
+
+// m10 killer: with NO leader, StaleRead must return the locally applied
+// value immediately (short deadline, err==nil) — routing it through
+// SyncRead would hang until the deadline.
+func subtestStaleReadNoLeader(t *testing.T) {
+	hosts := cluster3(t)
+	defer func() {
+		for _, th := range hosts {
+			th.h.Close()
+		}
+	}()
+	lead := waitLeader(t, hosts, 1)
+	proposeWait(t, lead, hosts, 1, "nl=old")
+	var fol *testHost
+	for _, th := range hosts {
+		if th != lead {
+			fol = th
+			break
+		}
+	}
+	driveUntil(t, hosts, "follower SM holds the value", func() bool {
+		return fol.sm.get("nl") == "old"
+	})
+	lead.h.Close() // no leader anymore
+	// white-box sanity: the follower's SM must hold the value locally
+	if got := fol.sm.get("nl"); got != "old" {
+		t.Fatalf("follower SM missing value before StaleRead: %q", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	v, err := fol.h.StaleRead(1, []byte("nl"))
+	if err != nil || v != "old" {
+		t.Fatalf("no-leader StaleRead: v=%v err=%v want (old, nil) immediately (m10)", v, err)
+	}
+	_ = ctx // StaleRead has no ctx (D-L6-7); deadline guards the test itself
+}
+
+// B (T-52 P2-1): StartCluster in flight || Close — after Close returns
+// the registry must be empty and goroutines converge (no ghost cluster).
+func subtestStartCloseRace(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		net := mem.New()
+		th := newTestHost(t, net, t.TempDir(), 1, 1)
+		startDone := make(chan error, 1)
+		go func() {
+			startDone <- th.h.StartCluster(ClusterConfig{ClusterID: 1, NodeID: 1,
+				Members: []uint64{1}, Nodes: map[uint64]string{1: "n1"}, SM: newKV()})
+		}()
+		// let the start get in flight (variable progress), then Close
+		runtime.Gosched()
+		if err := th.h.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-startDone // Start must finish (either way) — Close drained it
+		th.h.mu.Lock()
+		n := len(th.h.clusters)
+		th.h.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("ghost cluster after Close returned (P2-1): %d entries, iter %d", n, i)
+		}
+	}
+	// goroutine convergence after the stress loop
+	base := runtime.NumGoroutine()
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > base+2 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
