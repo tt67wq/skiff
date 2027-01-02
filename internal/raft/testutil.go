@@ -195,7 +195,18 @@ func (c *cluster) exec(p *peer, effs []Effect) {
 		case EffectApply:
 			p.applied = append(p.applied, e.Entries...)
 		case EffectTakeSnapshot:
+			// v5 §10 #7: simulate a synchronous L4 — adopt via the
+			// completion feedback and run its CompactBefore inline (no
+			// c.exec recursion: flushOutbox must not reorder same-batch
+			// Sends).
 			p.snap = e.Meta
+			res := p.s.SnapshotResult(e.Index, true)
+			if len(res) != 1 || res[0].Kind != EffectCompactBefore {
+				panic("raft: SnapshotResult(true) must return one CompactBefore")
+			}
+			if err := p.log.CompactBefore(res[0].Index); err != nil {
+				panic(err)
+			}
 		case EffectCompactBefore:
 			if err := p.log.CompactBefore(e.Index); err != nil {
 				panic(err)

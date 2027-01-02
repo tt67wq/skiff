@@ -84,6 +84,8 @@ func TestInstallSnapshotReset(t *testing.T) {
 		t.Fatalf("snapshot save AFTER log reset: %v", *ev)
 	}
 	t.Run("resetClearsVoteOnTermRaise", resetClearsVoteOnTermRaise)
+	// T-37 v5: Reset aborts an in-flight async writer first (G17, §3.5 step 0)
+	t.Run("asyncAbortOnReset", asyncAbortOnReset)
 }
 
 func TestResetCrashPoints(t *testing.T) {

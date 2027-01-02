@@ -23,13 +23,15 @@ import (
 // ---- test SM: idempotent set semantics ----
 
 type testSM struct {
-	mu       sync.Mutex
-	vals     map[string]string
-	calls    int
-	failUpd  bool
-	failSave bool
-	failRec  bool
-	events   *[]string // optional shared recorder
+	mu            sync.Mutex
+	vals          map[string]string
+	calls         int
+	failUpd       bool
+	failSave      bool
+	failRec       bool
+	events        *[]string     // optional shared recorder
+	parkLookup    chan struct{} // non-nil: Lookup blocks until closed
+	lookupEntered chan struct{} // closed when Lookup parks
 }
 
 func newSM() *testSM { return &testSM{vals: make(map[string]string)} }
@@ -53,6 +55,18 @@ func (s *testSM) Update(cmd []byte) (any, error) {
 }
 
 func (s *testSM) Lookup(cmd []byte) (any, error) {
+	s.mu.Lock()
+	park := s.parkLookup
+	entered := s.lookupEntered
+	s.parkLookup = nil
+	s.lookupEntered = nil
+	s.mu.Unlock()
+	if park != nil {
+		if entered != nil {
+			close(entered)
+		}
+		<-park
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.vals[string(cmd)], nil
@@ -223,6 +237,9 @@ func startMemNode(t *testing.T, net *mem.Network, id uint64, peers map[uint64]st
 	ts, _ := sm.(*testSM)
 	if gs, ok := sm.(*gatedSM); ok {
 		ts = gs.testSM
+	}
+	if as, ok := sm.(*asyncSM); ok {
+		ts = as.testSM
 	}
 	return &testNode{g: g, sm: ts, ticks: ticks, node: node, dir: dir,
 		pause: pause, resume: resume}

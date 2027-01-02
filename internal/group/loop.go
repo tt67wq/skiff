@@ -8,6 +8,11 @@ import (
 // loop is the single goroutine driving L3 + IO (§3.2).
 func (g *Group) loop() {
 	defer func() {
+		// v5 §3.10: converge an in-flight async writer BEFORE closing
+		// the log / SM (WriteTo is reading the SM).
+		if g.st != nil {
+			g.cancelPending()
+		}
 		// resources close AFTER the current round finished (P3-5)
 		if g.log != nil {
 			g.log.Close()
@@ -53,6 +58,8 @@ func (g *Group) loop() {
 			}
 		case req := <-g.reqCh:
 			g.runReq(req)
+		case res := <-g.snapDoneCh:
+			g.handleSnapDone(res) // v5: async completion (§3.11.2)
 		}
 		if g.isStopped() {
 			return
