@@ -1,6 +1,6 @@
 # skiff — 一个最小可用的多 group Raft 共识库
 
-> 状态：v33 · 2027-01-02 · 待确认项见 §11（L0–L5 已合入 main（L5 `e8d62ca`）；L6 v2 定稿、实现任务 T-51 待派；L7 设计草案中）
+> 状态：v34 · 2027-01-02 · 待确认项见 §11（L0–L5 已合入 main（L5 `e8d62ca`）；L6 实现已交 T-51 @ `dedcce9`（T-52 评审 pass、T-53 签核中）；L7 设计 v2.1 定稿入 main（D-L7-1~5 待拍板））
 > dragonboat 只作参考，不照抄代码；构建顺序自下而上，每层独立可测。
 > **维护规则**：已完成层在 §3 只留一行（细节进 `docs/LN.md`）；每次更新顺手删掉已过期的话。
 > **评审不入库**：评审报告与测试签核报告（`reviews/*.md`）**不进 main**——只留在 worker 分支，用 `git show <branch>:reviews/...` 读；issues/PLAN 引用评审一律写「分支 @ SHA」。
@@ -120,7 +120,7 @@ type StateMachine interface {
 
 ### L7 加固（不新增包）
 
-- 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。
+- 模型测试（随机事件 + 随机分区/杀节点 + 最终一致性比对）、故障注入、基准、文档。设计见 `docs/L7.md` v2.1（D-L7-1~5 待拍板）。
 - DoD：1000 个随机种子全部通过（见 §8）。
 
 ## 4. 关键设计决策
@@ -295,3 +295,6 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
   （P2-1 读点泄漏补偿取消 + P3-1/2/3 + m11/m17 两条杀手子测）；T-50 复签 **pass** @ `3d68796`（13/13 杀）。
   新开 ISSUE-54（L4 `RequestReadIndex` 用 `context.Background()` 提交，忙 loop 下调用方 ctx 不可中断；L5 已绕行）。
   `docs/L5.md` 补 T-47 P3 注记（`71174d8`）。L6 实现任务 T-51 已备好待派。
+- 2027-01-02 v34：**L7 设计 v2.1 定稿并入 main**（`docs/L7.md` 369 行）——T-46 v1 @ `08b5986`；T-54 评审 **fail** @ `363539c`（P1×2：memstore 复用在 g.Stop 关 log 后不可行、session→group 单向依赖使 group 包测试不能 import session；P2×4 + P3×5）；
+  T-55 v2 @ `237405b` 全 11 条回灌；T-56 复审 **pass** @ `b487a29`（P3×3：崩溃点 ① 行映射方向相反等）；T-57 v2.1 @ `9b6ef14` 微修。D-L7-1~5 全部评审可拍、待 user 拍板。
+  L6：T-51 实现 @ `dedcce9`（生产 621 行 + host_test 1128 行，8 顶层、4/4 变异杀）；T-52 评审 **pass** @ `1f48d2b`（P2×1：StartCluster‖Close 竞态留活 cluster；P3×7）；T-53 签核进行中。
