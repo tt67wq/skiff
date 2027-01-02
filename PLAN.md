@@ -280,3 +280,4 @@ ISSUE-5（`storage.ErrCorrupt` 未返回）、ISSUE-21（`CompactBefore` 钳 bou
   P2-1 投递 goroutine 不死锁论证更正、P2-2 重启 Members 必须与首启一致（initVoters 基底）、P2-3 NumGoroutine 短轮询收敛、
   P2-4 并发 API 子测；P3×5（NewSession 措辞/未知 To/不 close(ticks)/§3.4 引用/fileutil 白名单）；U-1~U-4 全部拍板；
   PLAN §2 `ProposeSession` 改 `error` + 增 `Addr()`、§3 L6「扫描数据目录」→「显式指名恢复」。
+  **T-42 复审 pass @ `2a34a7d`**（P1×2/P2×4/P3×5 逐条核对到位；新 P3×3 措辞级 ← 已随手清：`Addr()` 注入备注、§3.5 旧句、§2.2 时态）。
