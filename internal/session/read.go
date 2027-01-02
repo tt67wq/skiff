@@ -154,7 +154,22 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 	// here: S5 requires the caller's deadline to win even while the
 	// loop is busy (finding recorded in reviews/T-43-report.md).
 	reqDone := make(chan error, 1)
-	go func() { reqDone <- requestReadIndex(r.g, id) }()
+	abort := make(chan struct{})
+	go func() {
+		err := requestReadIndex(r.g, id)
+		// P2-1: if the caller already timed out, our cancel may have
+		// reached the loop BEFORE this reqRead was processed (no-op on
+		// a not-yet-registered read point). The request has now been
+		// processed (registered or failed): re-cancel AFTER it, so a
+		// late registration can never leak. CancelReadIndex is
+		// idempotent — the double cancel is harmless.
+		select {
+		case <-abort:
+			cancelReadIndex(r.g, id)
+		default:
+		}
+		reqDone <- err
+	}()
 	select {
 	case err := <-reqDone:
 		if err != nil {
@@ -168,12 +183,14 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 			return nil, err
 		}
 	case <-ctx.Done():
+		close(abort) // arm the compensating cancel (P2-1)
 		cancelReadIndex(r.g, id)
 		r.mu.Lock()
 		delete(r.pending, id)
 		r.mu.Unlock()
 		return nil, ctx.Err()
 	case <-r.done:
+		close(abort) // reader/group died mid-submit: same compensation
 		r.mu.Lock()
 		delete(r.pending, id)
 		err := r.err
@@ -186,6 +203,16 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 // waitReady waits for the confirmed read point, the caller deadline, or
 // Reader/group death (§3.4 second select).
 func (r *Reader) waitReady(ctx context.Context, id uint64, ch chan uint64, cmd []byte) (any, error) {
+	// P3-3: a Ready already buffered must win over r.done — the read
+	// point was confirmed before the pump exited; discarding it would
+	// turn a successful read into a terminal error (§3.4 ch-first).
+	select {
+	case idx, ok := <-ch:
+		if ok {
+			return r.g.LookupAfter(ctx, idx, cmd)
+		}
+	default:
+	}
 	select {
 	case idx, ok := <-ch:
 		if !ok { // pump exited: terminal error
