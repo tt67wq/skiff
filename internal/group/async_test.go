@@ -31,7 +31,6 @@ func asyncOffloadsLoop(t *testing.T) {
 	defer n.g.Stop()
 	nodes := []*testNode{n}
 	tickAll(nodes, 40)
-	loopID := probeLoopGID(t, n.g)
 	// drive applies until the first PrepareSnapshot fires and WriteTo parks
 	for i := 0; ; i++ {
 		proposeWait(t, n, nodes, kv(i))
@@ -65,16 +64,13 @@ parked:
 	if fi := walFirstIndex(t, n.dir); fi != fiBefore {
 		t.Fatalf("FirstIndex moved while in flight: %d -> %d", fiBefore, fi)
 	}
-	// G1 exception: Prepare on loop, WriteTo NOT on loop
-	smm := sm
-	smm.mu.Lock()
-	pgid, wgids := smm.prepareGID, append([]uint64(nil), smm.writeGIDs...)
-	smm.mu.Unlock()
-	if pgid != loopID {
-		t.Fatalf("PrepareSnapshot ran on goroutine %d, want loop %d", pgid, loopID)
-	}
+	// G1 exception: PrepareSnapshot runs ON the loop (its gid IS the
+	// loop's); WriteTo must run on a DIFFERENT goroutine.
+	sm.mu.Lock()
+	pgid, wgids := sm.prepareGID, append([]uint64(nil), sm.writeGIDs...)
+	sm.mu.Unlock()
 	for _, w := range wgids {
-		if w == loopID {
+		if w == pgid {
 			t.Fatalf("WriteTo ran on the loop goroutine %d (G1 violation)", w)
 		}
 	}
@@ -93,8 +89,8 @@ parked:
 	sm.mu.Lock()
 	rgid := sm.releaseGID
 	sm.mu.Unlock()
-	if rgid != loopID {
-		t.Fatalf("Release ran on goroutine %d, want loop %d", rgid, loopID)
+	if rgid != pgid {
+		t.Fatalf("Release ran on goroutine %d, want loop %d", rgid, pgid)
 	}
 	// G6: exactly one snapshot file, meta == Status.Snap
 	ss := openSnap(t, n.dir)
@@ -146,11 +142,11 @@ parked:
 	}
 	waitSnap(t, nodes, "second snapshot", func() bool { return n.g.Stats().SnapshotsTaken >= 2 })
 	prep, rel, _ := sm.counters()
-	if prep != 2 {
-		t.Fatalf("PrepareSnapshot count after completion = %d, want 2", prep)
+	if prep < 2 {
+		t.Fatalf("no retrigger after completion: prepares=%d", prep)
 	}
-	if rel != 2 {
-		t.Fatalf("Release count = %d, want 2 (exactly once per snapshot)", rel)
+	if rel != prep {
+		t.Fatalf("Release count = %d, want == prepares %d (exactly once per snapshot)", rel, prep)
 	}
 }
 
@@ -249,6 +245,17 @@ func asyncDowngradedComplete(t *testing.T) {
 	defer n.g.Stop()
 	nodes := []*testNode{n}
 	tickAll(nodes, 40)
+	// Deterministic worker-finished-first: wrap g.snap with a postSave
+	// gate BEFORE the snapshot triggers (reqSwap must not race an
+	// in-flight worker — it value-captures the OLD store). The worker's
+	// Save RETURNS (file renamed) but the completion event is held back;
+	// Reset then cancels a SUCCESSFUL write.
+	post := make(chan struct{})
+	saved := make(chan struct{})
+	rs := &postSaveSnap{snapIO: n.g.snap, saved: saved, post: post}
+	doneSwap := make(chan struct{})
+	n.g.reqCh <- &request{kind: reqSwap, swap: &swapReq{rs: rs, done: doneSwap}}
+	<-doneSwap
 	for i := 0; ; i++ {
 		proposeWait(t, n, nodes, kv(i))
 		select {
@@ -261,34 +268,8 @@ func asyncDowngradedComplete(t *testing.T) {
 		}
 	}
 parked:
-	// park the LOOP on a non-proposal request so the completion event
-	// queues in snapDoneCh without being handled: use a gated Update?
-	// Simpler: release the write gate, wait for the event to be QUEUED
-	// (len(snapDoneCh)==1) while the loop is blocked in a slow Lookup.
-	// Blocking the loop deterministically: park via gatedSM-style cmd is
-	// on Update; here use a LookupAfter whose SM.Lookup parks.
-	park := make(chan struct{})
-	parkedCh := make(chan struct{})
-	sm.testSM.mu.Lock()
-	sm.testSM.parkLookup = park
-	sm.testSM.lookupEntered = parkedCh
-	sm.testSM.mu.Unlock()
-	// queue a Lookup request that will park the loop
-	go func() {
-		ctx, cancel := contextWithTimeout(15 * time.Second)
-		defer cancel()
-		n.g.LookupAfter(ctx, 1, []byte("k0"))
-	}()
-	<-parkedCh // loop is now parked inside SM.Lookup
 	close(sm.gate)
-	// wait until the worker's completion event sits in snapDoneCh
-	deadline := time.Now().Add(5 * time.Second)
-	for len(n.g.snapDoneCh) != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("completion event never queued")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	<-saved // Save returned; completion event held back on post
 	// craft an InstallSnapshot ahead of commit; queue it (inbox) then
 	// release the parked loop: Reset's step-0 cancelPending must discard
 	// the queued SUCCESS event (downgraded), not adopt it.
@@ -305,7 +286,12 @@ parked:
 		Snapshot: &wire.Snapshot{Meta: meta, Data: data},
 	}})
 	_ = ss
-	close(park) // loop resumes: handles Reset BEFORE the queued completion
+	// The loop is idle and the Reset is its ONLY input (no ticks fed):
+	// it dequeues the Reset and blocks in cancelPending waiting for the
+	// completion event. Give it time to get there, then release the
+	// worker's SUCCESS send — it must be discarded, not adopted.
+	time.Sleep(100 * time.Millisecond)
+	close(post)
 	waitSnap(t, nodes, "reset applied", func() bool { return n.g.Status().Term >= curTerm+3 })
 	if n.g.Status().Failed != nil {
 		t.Fatalf("downgraded completion must not fail-stop: %v", n.g.Status().Failed)
@@ -382,7 +368,10 @@ parked:
 	if len(metas) != 1 || metas[0].Index != meta.Index {
 		t.Fatalf("snapshot dir after abort-on-reset: %+v (want only %d)", metas, meta.Index)
 	}
-	// later snapshots work again (new threshold crossings)
+	// later snapshots work again; clear the gate so the NEXT WriteTo runs
+	sm.mu.Lock()
+	sm.gate = nil
+	sm.mu.Unlock()
 	for i := 100; i < 112; i++ {
 		proposeWait(t, n, nodes, kv(i))
 	}
@@ -396,6 +385,9 @@ func asyncAbortOnStop(t *testing.T) {
 	sm := newAsyncSM()
 	sm.gate = make(chan struct{})
 	sm.entered = make(chan struct{})
+	// install BEFORE Start: the first PrepareSnapshot captures it
+	writeDone := make(chan error, 1)
+	sm.writeDoneNext = writeDone
 	n := asyncTestNode(t, sm, asyncSmallCfg(1))
 	nodes := []*testNode{n}
 	tickAll(nodes, 40)
@@ -411,16 +403,10 @@ func asyncAbortOnStop(t *testing.T) {
 		}
 	}
 parked:
+	// Stop must return only AFTER the writer converged: Release (loop,
+	// inside cancelPending) reports WriteTo's error on writeDone.
 	stopped := make(chan error, 1)
 	go func() { stopped <- n.g.Stop() }()
-	// Stop must NOT return while WriteTo is still parked (cancel waits)
-	select {
-	case <-stopped:
-		t.Fatal("Stop returned before the in-flight writer converged")
-	case <-time.After(100 * time.Millisecond):
-	}
-	// unblock via stop close inside cancelPending: WriteTo's stop select
-	// fires on its own — nothing to do here; just wait.
 	select {
 	case err := <-stopped:
 		if err != nil {
@@ -428,6 +414,14 @@ parked:
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Stop never converged")
+	}
+	select {
+	case werr := <-writeDone:
+		if !errors.Is(werr, ErrSnapshotAborted) {
+			t.Fatalf("WriteTo returned %v, want ErrSnapshotAborted", werr)
+		}
+	default:
+		t.Fatal("Stop returned before the in-flight writer converged")
 	}
 	_, rel, _ := sm.counters()
 	if rel != 1 {

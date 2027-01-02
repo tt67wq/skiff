@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tt67wq/skiff/internal/raft"
+	"github.com/tt67wq/skiff/internal/storage"
 	"github.com/tt67wq/skiff/internal/transport/mem"
 	"github.com/tt67wq/skiff/internal/wal"
 )
@@ -23,19 +24,22 @@ import (
 // (-race); goroutine ids recorded for the G1 exception check.
 type asyncSM struct {
 	*testSM
-	mu          sync.Mutex
-	prepares    int
-	releases    int
-	writes      int
-	prepareGID  uint64
-	releaseGID  uint64
-	writeGIDs   []uint64
-	gate        chan struct{} // non-nil: WriteTo blocks until closed or stop
-	entered     chan struct{} // closed once when the first WriteTo starts
-	enteredOnce sync.Once
-	selfAbort   bool // WriteTo returns ErrSnapshotAborted spontaneously
-	writeErr    error
-	prepErr     error
+	mu            sync.Mutex
+	prepares      int
+	releases      int
+	writes        int
+	prepareGID    uint64
+	releaseGID    uint64
+	writeGIDs     []uint64
+	gate          chan struct{} // non-nil: WriteTo blocks until closed or stop
+	entered       chan struct{} // closed once when the first WriteTo starts
+	enteredOnce   sync.Once
+	selfAbort     bool // WriteTo returns ErrSnapshotAborted spontaneously
+	writeErr      error
+	prepErr       error
+	writeDone     chan error    // current view's WriteTo return report
+	writeDoneNext chan error    // installed on the NEXT PrepareSnapshot
+	stopWatch     chan struct{} // non-nil: closed when WriteTo's stop closes
 }
 
 func newAsyncSM() *asyncSM { return &asyncSM{testSM: newSM()} }
@@ -63,7 +67,7 @@ func (s *asyncSM) PrepareSnapshot(idx uint64) (SnapshotView, error) {
 	if err := s.testSM.SaveSnapshot(&buf); err != nil {
 		return nil, err
 	}
-	return &asyncView{sm: s, data: buf.Bytes(), idx: idx}, nil
+	return &asyncView{sm: s, data: buf.Bytes(), idx: idx, done: s.writeDoneNext}, nil
 }
 
 func (s *asyncSM) counters() (prepares, releases, writes int) {
@@ -76,6 +80,8 @@ type asyncView struct {
 	sm   *asyncSM
 	data []byte
 	idx  uint64
+	done chan error // captured at Prepare time (race-free install)
+	err  error      // WriteTo's return; sent on done from Release
 }
 
 func (v *asyncView) WriteTo(w io.Writer, stop <-chan struct{}) error {
@@ -87,7 +93,23 @@ func (v *asyncView) WriteTo(w io.Writer, stop <-chan struct{}) error {
 	selfAbort := s.selfAbort
 	writeErr := s.writeErr
 	entered := s.entered
+	done := v.done
 	s.mu.Unlock()
+	s.mu.Lock()
+	watch := s.stopWatch
+	s.stopWatch = nil
+	s.mu.Unlock()
+	if watch != nil {
+		watchStop(stop, watch)
+	}
+	err := v.write(gate, selfAbort, writeErr, entered, w, stop)
+	v.err = err // reported from Release (loop) — Stop waits for Release
+	_ = done
+	return err
+}
+
+func (v *asyncView) write(gate chan struct{}, selfAbort bool, writeErr error, entered chan struct{}, w io.Writer, stop <-chan struct{}) error {
+	s := v.sm
 	if entered != nil {
 		s.enteredOnce.Do(func() { close(entered) })
 	}
@@ -115,9 +137,12 @@ func (v *asyncView) WriteTo(w io.Writer, stop <-chan struct{}) error {
 
 func (v *asyncView) Release() {
 	v.sm.mu.Lock()
-	defer v.sm.mu.Unlock()
 	v.sm.releases++
 	v.sm.releaseGID = gid()
+	v.sm.mu.Unlock()
+	if v.done != nil {
+		v.done <- v.err
+	}
 }
 
 // probeLoopGID finds the goroutine running (*Group).loop in a stack dump.
@@ -190,6 +215,7 @@ func walFirstIndex(t *testing.T, dir string) uint64 {
 	lg.Close()
 	return fi
 }
+
 // contextWithTimeout is a tiny alias used by async subtests.
 func contextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), d)
@@ -205,3 +231,28 @@ func snapshotDataOf(t *testing.T, sm StateMachine) []byte {
 	return buf.Bytes()
 }
 
+// postSaveSnap wraps a snapIO: Save signals 'saved' AFTER the real Save
+// returns (file renamed) and blocks on 'post' before returning, holding
+// back the worker's completion event (T-35 P3-3 deterministic race).
+type postSaveSnap struct {
+	snapIO
+	saved    chan struct{}
+	post     chan struct{}
+	once     sync.Once
+	stopSeen chan struct{} // closed when the captured stop channel closes
+}
+
+func (p *postSaveSnap) Save(meta storage.SnapshotMeta, fn func(io.Writer) error) error {
+	err := p.snapIO.Save(meta, fn)
+	p.once.Do(func() { close(p.saved) })
+	<-p.post
+	return err
+}
+
+// watchStop observes a stop channel from the test side (no loop fields).
+func watchStop(stop <-chan struct{}, seen chan struct{}) {
+	go func() {
+		<-stop
+		close(seen)
+	}()
+}

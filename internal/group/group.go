@@ -63,13 +63,13 @@ type Status struct {
 
 // Stats are read-only counters (docs/L4.md §2.1).
 type Stats struct {
-	ProposalRounds uint64
-	MergedRequests uint64
-	SendFails      uint64
-	InboxBlocks    uint64
-	OverlayHits    uint64
-	DroppedDeliver uint64
-	SnapshotsTaken uint64 // adopted async/sync snapshots (v5 D-L4-20)
+	ProposalRounds  uint64
+	MergedRequests  uint64
+	SendFails       uint64
+	InboxBlocks     uint64
+	OverlayHits     uint64
+	DroppedDeliver  uint64
+	SnapshotsTaken  uint64 // adopted async/sync snapshots (v5 D-L4-20)
 	SnapshotsFailed uint64 // aborted or discarded snapshots (v5 D-L4-20)
 }
 
@@ -219,15 +219,15 @@ func New(cfg Config) (*Group, error) {
 		cfg.MaxBatch = 64
 	}
 	g := &Group{
-		cfg:      cfg,
-		inbox:    make(chan []wire.Message, 256),
-		reqCh:    make(chan *request, 256),
-		stopCh:   make(chan struct{}),
-		done:     make(chan struct{}),
-		waiters:  make(map[uint64][]chan applyResult),
-		awaiters: make(map[uint64][]chan error),
+		cfg:        cfg,
+		inbox:      make(chan []wire.Message, 256),
+		reqCh:      make(chan *request, 256),
+		stopCh:     make(chan struct{}),
+		done:       make(chan struct{}),
+		waiters:    make(map[uint64][]chan applyResult),
+		awaiters:   make(map[uint64][]chan error),
 		snapDoneCh: make(chan snapDone, 1),
-		sender:   cfg.Transport,
+		sender:     cfg.Transport,
 	}
 	g.status.NodeID = cfg.NodeID
 	return g, nil

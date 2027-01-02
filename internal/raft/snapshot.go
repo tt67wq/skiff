@@ -5,10 +5,14 @@ import (
 	"github.com/tt67wq/skiff/internal/wire"
 )
 
-// maybeSnapshot emits TakeSnapshot(applied) + CompactBefore(j) when the
-// applied tail reaches SnapshotCount (§3.4). j keeps CatchUpEntries tail
-// entries for lagging followers and never regresses below FirstIndex.
+// maybeSnapshot emits TakeSnapshot(applied) when the applied tail reaches
+// SnapshotCount (§3.4, v5 §10): NO optimistic snapMeta advance and NO
+// same-batch CompactBefore — both happen only on SnapshotResult(idx, true).
+// While a snapshot is in flight it returns nil (I-snap-2, G15).
 func (s *State) maybeSnapshot() []Effect {
+	if s.snapPendingIdx != 0 {
+		return nil // in flight: suppress duplicate triggers
+	}
 	if s.appliedIndex-s.snapMeta.Index < s.cfg.SnapshotCount {
 		return nil
 	}
@@ -18,24 +22,24 @@ func (s *State) maybeSnapshot() []Effect {
 		return nil
 	}
 	meta := storage.SnapshotMeta{Index: idx, Term: t, Config: encodeVoters(s)}
-	// DEVIATION from docs/L3.md §3.4 literal formula (j = snapIdx+1-CatchUp):
-	// that keeps CatchUp entries ABOVE the OLD snapshot point, but the new
-	// snapshot at appliedIndex makes firstIndex far below snapIdx-CatchUp
-	// once applied >> snapIdx. Keep the tail below the NEW snapshot point:
-	// j = idx+1-CatchUp, so [j, idx] holds ~CatchUp entries for lagging peers
-	// (matches etcd/raft semantics; recorded in the impl report).
+	s.snapPendingIdx = idx
+	s.snapPendingMeta = meta
+	return []Effect{{Kind: EffectTakeSnapshot, Meta: meta, Index: idx}}
+}
+
+// snapshotCompactIndex is the §3.4.2 boundary formula: keep CatchUpEntries
+// tail entries below the NEW snapshot point, never below FirstIndex.
+// DEVIATION from docs/L3.md §3.4 literal formula (j = snapIdx+1-CatchUp
+// above the OLD point) recorded since T-28: matches etcd/raft semantics.
+func (s *State) snapshotCompactIndex(idx, firstIndex uint64) uint64 {
 	j := uint64(0)
 	if idx+1 > s.cfg.SnapshotCatchUpEntries {
 		j = idx + 1 - s.cfg.SnapshotCatchUpEntries
 	}
-	if fi := s.log.FirstIndex(); j < fi {
-		j = fi
+	if j < firstIndex {
+		j = firstIndex
 	}
-	s.snapMeta = meta // optimistic (fail-stop contract, §2.3)
-	return []Effect{
-		{Kind: EffectTakeSnapshot, Meta: meta, Index: idx},
-		{Kind: EffectCompactBefore, Index: j},
-	}
+	return j
 }
 
 // stepInstallSnapshot installs a leader snapshot (§3.4): only when it is
@@ -62,6 +66,10 @@ func (s *State) stepInstallSnapshot(msg wire.Message) []Effect {
 		s.voters, s.addrs, s.everRemoved = voters, addrs, removed
 	}
 	s.snapMeta = meta
+	// v5 §10 #1: a foreign snapshot replaces state; the local in-flight
+	// snapshot (if any) is void.
+	s.snapPendingIdx = 0
+	s.snapPendingMeta = storage.SnapshotMeta{}
 	s.pendingConfigIndex = 0
 	if !s.voters[s.id] {
 		s.removed = true

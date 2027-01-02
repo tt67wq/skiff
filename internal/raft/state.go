@@ -98,6 +98,10 @@ type State struct {
 	everRemoved        map[uint64]bool
 
 	snapMeta storage.SnapshotMeta
+	// v5 (§10): in-flight local snapshot; snapMeta advances only on
+	// SnapshotResult(idx, true). 0 = none in flight.
+	snapPendingIdx  uint64
+	snapPendingMeta storage.SnapshotMeta
 
 	electionDeadline  uint64
 	heartbeatDeadline uint64

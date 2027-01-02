@@ -23,13 +23,13 @@ import (
 // ---- test SM: idempotent set semantics ----
 
 type testSM struct {
-	mu       sync.Mutex
-	vals     map[string]string
-	calls    int
-	failUpd  bool
-	failSave bool
-	failRec  bool
-	events   *[]string // optional shared recorder
+	mu            sync.Mutex
+	vals          map[string]string
+	calls         int
+	failUpd       bool
+	failSave      bool
+	failRec       bool
+	events        *[]string     // optional shared recorder
 	parkLookup    chan struct{} // non-nil: Lookup blocks until closed
 	lookupEntered chan struct{} // closed when Lookup parks
 }
