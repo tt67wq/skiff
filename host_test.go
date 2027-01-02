@@ -1271,13 +1271,26 @@ func subtestStaleReadNoLeader(t *testing.T) {
 	if got := fol.sm.get("nl"); got != "old" {
 		t.Fatalf("follower SM missing value before StaleRead: %q", got)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	v, err := fol.h.StaleRead(1, []byte("nl"))
-	if err != nil || v != "old" {
-		t.Fatalf("no-leader StaleRead: v=%v err=%v want (old, nil) immediately (m10)", v, err)
+	// StaleRead has no ctx (D-L6-7); guard the call itself so the m10
+	// mutant (routes through SyncRead, blocks forever without a leader)
+	// fails fast instead of hanging the whole run.
+	type sr struct {
+		v   any
+		err error
 	}
-	_ = ctx // StaleRead has no ctx (D-L6-7); deadline guards the test itself
+	ch := make(chan sr, 1)
+	go func() {
+		v, err := fol.h.StaleRead(1, []byte("nl"))
+		ch <- sr{v, err}
+	}()
+	select {
+	case got := <-ch:
+		if got.err != nil || got.v != "old" {
+			t.Fatalf("no-leader StaleRead: v=%v err=%v want (old, nil) (m10)", got.v, got.err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("no-leader StaleRead did not return within 300ms — not local-immediate (m10)")
+	}
 }
 
 // B (T-52 P2-1): StartCluster in flight || Close — after Close returns
