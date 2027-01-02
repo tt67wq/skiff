@@ -727,9 +727,11 @@ func subtestPumpHoldsCh(t *testing.T) {
 	cancelEntered := make(chan struct{})
 	cancelRelease := make(chan struct{})
 	var cancelOnce sync.Once
+	var cancelCalls int32
 	cancelReadIndex = func(g *group.Group, cid uint64) {
 		if cid == id {
 			cancelOnce.Do(func() { close(cancelEntered); <-cancelRelease })
+			atomic.AddInt32(&cancelCalls, 1)
 		}
 		oldCancel(g, cid)
 	}
@@ -755,6 +757,12 @@ func subtestPumpHoldsCh(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("waiter never returned after release")
 	}
+	// wait for the compensating cancel (2nd call for id) so the submit
+	// goroutine is past its seam reads before we restore the variables
+	// (restoring earlier races with read.go's abort-check — observed).
+	driveUntil(t, ns, "compensating cancel done", func() bool {
+		return atomic.LoadInt32(&cancelCalls) >= 2
+	})
 	requestReadIndex, cancelReadIndex = oldReq, oldCancel
 	// pump must still be alive: a fresh read must succeed promptly.
 	stop := make(chan struct{})
