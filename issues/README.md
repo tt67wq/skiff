@@ -17,3 +17,5 @@
 | [50](ISSUE-50.md) | medium | L3 `advanceCommit` 空读仍推进 `appliedIndex`：follower 提交出「appliedIndex 前进但 `EffectApply.Entries` 为空」缝隙 |
 | [51](ISSUE-51.md) | medium | L3 无 inflight 重发定时器 + `stepPreVote` 接收方 lease 检查在等步驱动下活锁 |
 | [52](ISSUE-52.md) | low | L4 遗留 P3 ×4（T-32R2 / T-32T2 / T-32R）：m1 钉住不稳、docs 措辞、errProposalKind 注入用例、walOpener 形状 |
+| [53](ISSUE-53.md) | low | Host.Join 首启等待态（L6）：新节点以目标成员表首启 + PreVote 常开的局限与上游等待态 |
+| [54](ISSUE-54.md) | medium | L4 `RequestReadIndex` 用 `context.Background()` 提交：忙 loop 下调用方 ctx 无法中断（L5 绕行） |
