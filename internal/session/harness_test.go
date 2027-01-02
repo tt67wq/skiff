@@ -169,13 +169,19 @@ func single(t *testing.T, sm *testSM) *testNode {
 
 func cluster3(t *testing.T) []*testNode {
 	t.Helper()
+	ns, _ := cluster3WithNet(t)
+	return ns
+}
+
+func cluster3WithNet(t *testing.T) ([]*testNode, *mem.Network) {
+	t.Helper()
 	net := mem.New()
 	peers := map[uint64]string{1: "n1", 2: "n2", 3: "n3"}
 	ns := make([]*testNode, 3)
 	for i := uint64(1); i <= 3; i++ {
 		ns[i-1] = startNode(t, net, i, peers, nil)
 	}
-	return ns
+	return ns, net
 }
 
 // tickSure feeds one tick with a bounded wait: if the loop is stalled

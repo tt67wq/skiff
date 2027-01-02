@@ -223,7 +223,10 @@ func TestMachineSnapshot(t *testing.T) {
 		}
 	})
 	t.Run("trailingExtra", func(t *testing.T) {
-		extra := append(append([]byte(nil), buf.Bytes()...), 0xAB)
+		// NOTE: an inner that ReadAll-swallows the tail is NOT observable
+		// from Machine; that path is guaranteed by the inner contract
+		// (must consume exactly its own bytes). Below: fixedSM (tail
+		// survives inner) and shortSM (tail left by inner) both reject.
 		// strict SM with a FIXED-size blob: trailing byte survives inner
 		// recover and must be rejected (docs/L5.md §3.3)
 		fsm := &fixedSM{newSM()}
@@ -236,7 +239,6 @@ func TestMachineSnapshot(t *testing.T) {
 		if err := Wrap(&fixedSM{newSM()}).RecoverFromSnapshot(bytes.NewReader(fextra)); err == nil {
 			t.Fatal("trailing byte after inner accepted (EOF check)")
 		}
-		_ = extra
 		// Machine-side probe: inner that stops early leaves bytes for
 		// the Machine's 1-byte EOF check -> must error too
 		if err := Wrap(&shortSM{newSM()}).RecoverFromSnapshot(bytes.NewReader(buf.Bytes())); err == nil {

@@ -123,6 +123,12 @@ func (r *Reader) nextID() uint64 {
 	}
 }
 
+// Test seams (docs/L4.md §7 precedent): allow counting/injection in
+// white-box tests; production always uses the real group methods.
+// Tests must restore via defer; t.Parallel is banned in this package.
+var requestReadIndex = func(g *group.Group, id uint64) error { return g.RequestReadIndex(id) }
+var cancelReadIndex = func(g *group.Group, id uint64) { g.CancelReadIndex(id) }
+
 // SyncRead: ReadIndex confirm -> wait applied -> Lookup (§3.4). Timeout
 // cancels the L3 read (S5); a late Ready is dropped by the pump.
 func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
@@ -148,7 +154,7 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 	// here: S5 requires the caller's deadline to win even while the
 	// loop is busy (finding recorded in reviews/T-43-report.md).
 	reqDone := make(chan error, 1)
-	go func() { reqDone <- r.g.RequestReadIndex(id) }()
+	go func() { reqDone <- requestReadIndex(r.g, id) }()
 	select {
 	case err := <-reqDone:
 		if err != nil {
@@ -162,7 +168,7 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 			return nil, err
 		}
 	case <-ctx.Done():
-		r.g.CancelReadIndex(id)
+		cancelReadIndex(r.g, id)
 		r.mu.Lock()
 		delete(r.pending, id)
 		r.mu.Unlock()
@@ -174,6 +180,12 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 		r.mu.Unlock()
 		return nil, err
 	}
+	return r.waitReady(ctx, id, ch, cmd)
+}
+
+// waitReady waits for the confirmed read point, the caller deadline, or
+// Reader/group death (§3.4 second select).
+func (r *Reader) waitReady(ctx context.Context, id uint64, ch chan uint64, cmd []byte) (any, error) {
 	select {
 	case idx, ok := <-ch:
 		if !ok { // pump exited: terminal error
@@ -184,7 +196,7 @@ func (r *Reader) SyncRead(ctx context.Context, cmd []byte) (any, error) {
 		}
 		return r.g.LookupAfter(ctx, idx, cmd)
 	case <-ctx.Done():
-		r.g.CancelReadIndex(id) // S5: cancel on timeout
+		cancelReadIndex(r.g, id) // S5: cancel on timeout
 		r.mu.Lock()
 		delete(r.pending, id)
 		r.mu.Unlock()

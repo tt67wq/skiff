@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,6 +206,162 @@ func TestSyncReadCancelAndLateReady(t *testing.T) {
 	if err3 != nil || v3 != "lv" {
 		t.Fatalf("read3 after late Ready: v=%v err=%v (poisoned)", v3, err3)
 	}
+
+	// P2-1: cancel-before-register must still end with a cancel AFTER the
+	// reqRead is processed. Deterministic: gate RequestReadIndex itself so
+	// the submit is provably unprocessed when the caller ctx expires.
+	t.Run("SyncReadCancelBeforeRegister", func(t *testing.T) {
+		n := single(t, nil)
+		defer n.g.Stop()
+		ns := []*testNode{n}
+		tickAll(ns, 40)
+		driveUntil(t, ns, "leader", func() bool { return n.g.Status().Applied >= 1 })
+		r, err := NewReaderWithSeed(n.g, 4901)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var cancelAfterReturn int32
+		var returned int32
+		oldReq, oldCancel := requestReadIndex, cancelReadIndex
+		defer func() { requestReadIndex, cancelReadIndex = oldReq, oldCancel }()
+		var gateOnce sync.Once
+		requestReadIndex = func(g *group.Group, id uint64) error {
+			gateOnce.Do(func() {
+				close(entered)
+				<-release // loop has NOT seen reqRead yet
+			})
+			err := oldReq(g, id)
+			atomic.StoreInt32(&returned, 1)
+			return err
+		}
+		cancelReadIndex = func(g *group.Group, id uint64) {
+			if atomic.LoadInt32(&returned) == 1 {
+				atomic.AddInt32(&cancelAfterReturn, 1)
+			}
+			oldCancel(g, id)
+		}
+
+		ctx, cancel := context.WithTimeout(ctxBG(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			v, err := r.SyncRead(ctx, []byte("k"))
+			if v != nil {
+				t.Errorf("timed-out read returned value %v", v)
+			}
+			done <- err
+		}()
+		<-entered // submit goroutine parked BEFORE RequestReadIndex runs
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("SyncRead: err=%v want DeadlineExceeded (S5 immediate)", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("SyncRead did not return promptly on ctx expiry (S5)")
+		}
+		// now let the submit through: reqRead registers AFTER the cancel
+		close(release)
+		driveUntil(t, ns, "compensating cancel", func() bool {
+			return atomic.LoadInt32(&cancelAfterReturn) >= 1
+		})
+		// and the loop must actually process both requests: tick a while,
+		// then a fresh read still works (no poisoned state)
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				tickAll(ns, 1)
+			}
+		}()
+		defer close(stop)
+		ctx2, cancel2 := context.WithTimeout(ctxBG(), 5*time.Second)
+		defer cancel2()
+		if v, err := r.SyncRead(ctx2, []byte("k")); err != nil || v != "" {
+			t.Fatalf("fresh read after leak scenario: v=%v err=%v", v, err)
+		}
+	})
+
+	// P3-2: leader isolated from both followers -> SyncRead must time out
+	// with ctx.Err() and nil value, never a stale local value (S4, DoD-2).
+	t.Run("SyncReadLeaderIsolated", func(t *testing.T) {
+		ns, net := cluster3WithNet(t)
+		defer func() {
+			for _, n := range ns {
+				n.g.Stop()
+			}
+		}()
+		lead := waitLeader(t, ns)
+		proposeWait(t, lead, ns, string(EncodePlain([]byte("iso=v"))))
+		var fol *testNode
+		for _, n := range ns {
+			if n != lead {
+				fol = n
+				net.Partition(1, lead.g.Status().NodeID, n.g.Status().NodeID)
+			}
+		}
+		driveUntil(t, ns, "follower applied", func() bool {
+			return fol.g.Status().Applied >= lead.g.Status().Applied
+		})
+		r, err := NewReaderWithSeed(fol.g, 4902)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				tickAll(ns, 1)
+			}
+		}()
+		defer close(stop)
+		ctx, cancel := context.WithTimeout(ctxBG(), 500*time.Millisecond)
+		defer cancel()
+		v, err := r.SyncRead(ctx, []byte("iso"))
+		if !errors.Is(err, context.DeadlineExceeded) || v != nil {
+			t.Fatalf("isolated SyncRead: v=%v err=%v want (nil, DeadlineExceeded) — no stale value (S4)", v, err)
+		}
+	})
+
+	// P3-3: a Ready already buffered in ch must win over r.done (white-box:
+	// waitReady invoked directly with a pre-filled ch and closed done —
+	// exactly the state after pump delivers then exits).
+	t.Run("ReaderReadyBeatsDone", func(t *testing.T) {
+		n := single(t, nil)
+		defer n.g.Stop()
+		ns := []*testNode{n}
+		tickAll(ns, 40)
+		driveUntil(t, ns, "leader", func() bool { return n.g.Status().Applied >= 1 })
+		idx, err := n.g.Propose(EncodePlain([]byte("rb=1")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		driveUntil(t, ns, "applied", func() bool { return n.g.Status().Applied >= idx })
+		// bare white-box Reader (no pump): exactly the post-delivery
+		// state — done closed by pump exit, ch already holding the idx.
+		r := &Reader{g: n.g, pending: make(map[uint64]chan uint64), done: make(chan struct{})}
+		close(r.done)
+		ch := make(chan uint64, 1)
+		ch <- idx
+		v, err := r.waitReady(ctxBG(), 7, ch, []byte("rb"))
+		if err != nil || v != "1" {
+			t.Fatalf("buffered Ready lost to r.done: v=%v err=%v want 1 (P3-3)", v, err)
+		}
+	})
+
 }
 
 func TestReaderLifecycle(t *testing.T) {
